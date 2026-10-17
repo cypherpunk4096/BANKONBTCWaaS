@@ -59,6 +59,46 @@ ICE gates the machine's radios with `rfkill`, soft-blocking a whole class at a t
 >   Core's P2P** — the node goes dark to peers, but the OS radios stay on. Use it to quiet the node
 >   while minting keys; use ICE AIRGAP to take the whole host RF-dark.
 
+### B2. netkeep — persistent LAN link, and the Wi-Fi HARD GATE
+The laptop's Wi-Fi uplink kept dropping (journal: `wpa_supplicant … CTRL-EVENT-DISCONNECTED reason=4`
+*inactivity timeout*, `reason=15` *4-way handshake timeout*, with `iwlwifi` power-save on). **netkeep**
+is the modular ICE extension that answers it — one Qt-free file, `bankon-qt/services/ice_netkeep.py`,
+used by the Qt 🧊 ICE tab, the standalone `~/ICE` tool (`ice_netkeep.py` beside `ice.py`), a CLI, and
+a headless systemd user unit:
+
+- **Watchdog** — every *N* s (default 5) ping the default gateway (`ping -c 3 -W 3`, loss % and
+  avg RTT recorded). **Never interrupts a live link:** a slow or lossy gateway is logged as
+  `degraded` (evidence, no action); a **drop** needs silence across all echoes for two probes — or
+  six while NetworkManager still reports *connected* — before the retry ladder touches anything.
+  Drops go to the ICE `.history` (`kind: ice-net`) with the link snapshot (SSID/BSSID/channel/
+  signal/IP/profile/power-save) and, from the journal, the 802.11 **reason code** in plain words.
+- **Systematic retry** — exponential backoff (5 s ×2 → 60 s cap, ±20 % jitter) up an escalation
+  **ladder**: `profile` (`nmcli connection up`) → `device` (disconnect/connect) → `radio`
+  (`nmcli radio wifi off/on`) → `driver` (`modprobe -r`/`modprobe`, **opt-in**, pkexec, Qt only).
+- **Verification after restore** — gateway · internet (ICMP 9.9.9.9) · DNS (a Core seed) · **Tor
+  SOCKS** when `bitcoin.conf` says the node uses it · **Core P2P** (`getnetworkinfo`: peers in/out,
+  `networkactive`, reachable nets). An `onlynet=onion` node is not asked for clearnet answers.
+- **The two usual culprits, one button each** — `⚡ power-save OFF` (`iw dev … set power_save off`
+  now + a NetworkManager drop-in `wifi.powersave=2` + the profile's own `powersave=2`, so it
+  persists) and `♾ autoconnect ∞` (`autoconnect-retries 0`, priority 10).
+- **📌 persist** — a systemd **user** unit `bankon-ice-netkeep.service` runs `ice_netkeep.py --watch`
+  without the app (same watchdog, same `.history`). While it is active the Qt panel only *observes*,
+  so the two never double-dial.
+- **Precedence** — ICE's wall always wins: under AIRGAP or the hard gate the watchdog **pauses**
+  itself (logged `paused`/`resumed`) and never fights the wall.
+- **🚧 Wi-Fi HARD GATE** — stronger than rfkill's soft block, which a driver or daemon can lift:
+  `nmcli radio wifi off` → device *unmanaged* → `ip link down` → `rfkill block wifi` →
+  **`modprobe -r <driver + its consumers>`** (resolved from `lsmod`, e.g. `iwldvm → iwlwifi`). The
+  interface **ceases to exist**. One pkexec prompt, the plan shown first; the module list is
+  remembered in `~/.bankon/ice-hardgate.json` so **🔌 up** reloads exactly those modules and hands
+  the device back to NetworkManager. Both edges are `.history` evidence (`kind: ice-gate`).
+- **Core Tor / P2P compatibility (optional, read-only)** — the panel reads `bitcoin.conf`
+  (`proxy`, `onion`, `listenonion`, `onlynet`, `torcontrol`, `i2psam`, `listen`) and reports the
+  Tor SOCKS port + `tor` service state when configured; nothing is written to Core's settings.
+
+CLI (no Qt): `python3 bankon-qt/services/ice_netkeep.py [--status | --verify | --drops 24 |
+--gate plan|down|up | --install --every 5 | --remove | --watch]`.
+
 ### C. Firewall (ufw) — the software wall
 ICE is Intrusion Countermeasure Electronics; it controls the **firewall** directly. The Network-wall
 section shows a live `🛡 firewall (ufw)` status (active/inactive + rule count, refreshed ~12 s) with
@@ -113,8 +153,30 @@ The Qt **🧊 ICE tab** (`bankon-qt/bankon_qt.py::IceTab`) adds, beside the CPU/
 - **🔀 transport switches** (`services/ice_transport.py`) — VPN · ₿luetooth · Ethernet · Infrared
   on/off, present in this tab and ⟲ SPINTRADE only; OS-backed shared state, pkexec-escalated.
 - **🔎 geo/IP forensics** (offline GeoLite2 City+ASN, distance from node) · **◎ show on Net Map**
-  cross-link · **📐 18-dp precision metrics** (shared Decimal core with ₿TC.oracle) ·
-  **🕸 EtherApe** live wire capture.
+  cross-link · **📐 18-dp precision metrics** (shared Decimal core with ₿TC.oracle).
+- **🕸 EtherApe** live wire capture — now with an **interface picker** and **BPF presets**:
+  `₿ P2P only (port 8333)` · `LAN — our subnet` · **`LAN non-₿`** (`net <subnet> and not port 8333`
+  — every LAN conversation that is *not* the node's own P2P: the forensic view) · everything ·
+  custom BPF. Each launch is `.history` evidence (`kind: ice-capture`).
+- **🔎 LAN forensics** (`services/ice_lan.py`) — *simplified Kismet + nmap, read by a sober McAfee*:
+  **survey** (every BSSID in range from NetworkManager's scan list; flags a second BSSID answering
+  for our SSID — mesh sibling vs. **evil twin** by vendor prefix + security, open/WEP links, weak
+  signal), **census** (kernel ARP table, free and silent; a remembered baseline turns a MAC into a
+  *NEW device since …*), **exposure** (`ss -ltn`: what this host offers the LAN — RPC/ZMQ on the LAN
+  is an alert, Console ports a warning, :8333 expected), and a **posture** verdict
+  SECURE / DEGRADED / RISK with one plain finding + one line of advice each. Nothing is probed until
+  you press ↻; the loud things (`nmap -sn`, `arp-scan`) only on click.
+- **🧰 tool shelf** (`services/ice_tools.py`) — *one job, one tool, one snippet* (GNU style). A data
+  table rendered as rows — adding a row **is** the extension mechanism. Chosen from Kali's defensive
+  shelf and dyne:bolic's OpenSnitch: `ifconfig` · `ping` · `wavemon` · `kismet` · `iw scan` ·
+  `arp-scan` · `nmap -sn` · `nmap` (self) · `tcpdump` (60 s evidence pcap) · `tshark` (conversations)
+  · `etherape` · `darkstat` · `ssh` · `sftp` · `ipfs add` (content-address the latest capture, pin
+  locally) · `opensnitch` · `ufw` (scope :8333 off the LAN). Each row shows the exact command,
+  found/missing (⬇ one-click install), and runs *as itself* (CLI → output box, TUI → a terminal,
+  GUI → launched). Every run is `.history` evidence (`kind: ice-tool`). No attack tools.
+- **One truth, three surfaces** — netkeep's link events (`drop` · `retry` · `restored` · `verified`
+  · `paused`) ride the **📡 Net Log** as kind `link` (filterable), and the LAN posture appears on
+  **Net Map → 🔬 Advanced → 🧊 ICE · LAN**.
 - **📜 connectivity evidence `.history`** — JSONL at `~/.bankon/.history`, rotating 5 MB × 20
   (100 MB ceiling; `BANKON_HISTORY_MB`/`BANKON_HISTORY_KEEP`). Export CSV/JSON, **⧉ mint** the
   digest as an Ordinal/anchor (gas measured in SAT, then the tx is followed from the local node),

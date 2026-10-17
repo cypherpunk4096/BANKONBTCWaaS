@@ -4,6 +4,38 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 **bankon-vault** (`bankon_vault.core.VAULT_VERSION`), **bankon-ord** (`bankon_ord.__version__`),
 **bankonOS installer** (`bankonos/install.sh`).
 
+## 2026-10-08 — 🧊 ICE netkeep: persistent LAN link · Wi-Fi HARD GATE · LAN forensics (kismet/nmap, sober)
+
+The laptop's Wi-Fi kept dropping (journal: `iwlwifi` + power-save → `inactivity timeout`,
+`4-way handshake timeout`). ICE grows three **modular, Qt-free extensions** under
+`bankon-qt/services/` — each a single file, each one job — surfaced in the Qt 🧊 I.C.E. tab, the
+standalone `~/ICE` tool, a CLI and a headless unit. See docs/ICE.md §B2 and §F.
+
+- `ice_netkeep.py` — **watchdog** (gateway `ping -c 3 -W 3` every N s with loss/RTT; a slow link
+  is `degraded`, never re-dialed — a drop needs total silence, longer while NetworkManager still
+  holds the link; drops logged to `.history` with the 802.11 reason), **systematic retry** (backoff 5 s ×2 → 60 s + jitter; ladder profile → device →
+  radio → opt-in driver reload), **verification after restore** (gateway · internet · DNS · Tor
+  SOCKS if `bitcoin.conf` uses it · Core P2P via `getnetworkinfo`), one-button fixes
+  (`⚡ power-save OFF` persisted via NM drop-in + profile; `♾ autoconnect ∞`), **📌 persist** as a
+  systemd *user* unit (the Qt panel observes while it acts), and the **🚧 Wi-Fi HARD GATE**:
+  `modprobe -r` the driver chain so the interface ceases to exist; plan shown, modules remembered,
+  `🔌 up` reloads them. Watchdog pauses under AIRGAP / the gate — ICE has precedence.
+- `ice_lan.py` — **survey** (BSSIDs in range; evil-twin vs mesh sibling on our SSID), **census**
+  (ARP table + remembered baseline → *NEW device*), **exposure** (`ss`: RPC/ZMQ on the LAN = alert),
+  **posture** SECURE / DEGRADED / RISK with plain findings and one-line advice.
+- `ice_tools.py` — the **tool shelf**: a data table of one-job tools with exact snippets
+  (ifconfig · ping · wavemon · kismet · iw · arp-scan · nmap · tcpdump · tshark · etherape ·
+  darkstat · ssh · sftp · ipfs · opensnitch · ufw); found/missing, ⬇ install, ▶ run as itself.
+- Qt: `IceNetKeep` + `IceLanForensics` panels; **EtherApe** launcher gains an interface picker and
+  BPF presets (`LAN non-₿` = subnet and not 8333); netkeep link events ride the **📡 Net Log**
+  (kind `link`); LAN posture on **Net Map → 🔬 Advanced → 🧊 ICE · LAN**.
+- `~/ICE/ice.py` (standalone, GPLv3): a compact netkeep row — link line, ↻ reconnect,
+  ⚡ power-save OFF, ✔ verify, 🚧/🔌 hard gate — via the same `ice_netkeep.py`.
+
+Verified offscreen (PySide6): link line, posture, verify (incl. 18 live Core peers), EtherApe
+presets, Net Log merge, Advanced page; watchdog ladder simulated drop → profile → device → radio →
+restored → verified.
+
 ## 2026-07-17 — ⚱ BANKON toll: golden-ratio tollkeeper for bridge/facilitation/mint (dexy 1.1.0)
 
 An on-chain toll leg for the DEXY module: **every BANKON facilitation** — bridge services, the

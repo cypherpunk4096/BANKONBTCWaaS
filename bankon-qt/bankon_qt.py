@@ -3067,6 +3067,14 @@ class AdvancedGeoWidget(QtWidgets.QWidget):
         self.lat_tbl.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
         lv.addWidget(self.lat_tbl, 1)
         tabs.addTab(lw, "📏 latency vs distance")
+        # 🧊 ICE · LAN — the wire the node sits on (fed by IceLanForensics via ice_fn; Main wires it)
+        iw = QtWidgets.QWidget(); iv = QtWidgets.QVBoxLayout(iw)
+        self.ice_fn = None
+        self.ice_lbl = QtWidgets.QLabel("open the 🧊 I.C.E. tab once (LAN forensics) — posture appears here")
+        self.ice_lbl.setWordWrap(True); self.ice_lbl.setTextFormat(QtCore.Qt.RichText)
+        self.ice_lbl.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse); self.ice_lbl.setAlignment(QtCore.Qt.AlignTop)
+        isc = QtWidgets.QScrollArea(); isc.setWidgetResizable(True); isc.setWidget(self.ice_lbl); iv.addWidget(isc)
+        tabs.addTab(iw, "🧊 ICE · LAN")
 
     @staticmethod
     def _hav_km(la1, lo1, la2, lo2):
@@ -3141,6 +3149,9 @@ class AdvancedGeoWidget(QtWidgets.QWidget):
                                                   "#F7931A" if eff > 0.2 else "#f85149"))
                 self.lat_tbl.setItem(i, j, it)
         self.lat_tbl.resizeColumnsToContents()
+        if self.ice_fn:
+            try: self.ice_lbl.setText(self.ice_fn())
+            except Exception as e: self.ice_lbl.setText(f"ICE · LAN unavailable: {e}")
 
 
 
@@ -5809,7 +5820,8 @@ class NetLogTab(QtWidgets.QWidget):
     (v1 legacy / v2 encrypted), protocol version, the peer's tip height at connect, network
     class (IPv4 / IPv6 / Tor / I2P / CJDNS), and the disconnect / failure reason."""
     KIND_COLOR = {"connected": "#16C784", "inbound": "#00BFFF", "disconnect": "#F7931A",
-                  "failed": "#f85149", "feeler": "#9d7bd8", "local": "#8aa0b4", "info": "#6a7f92"}
+                  "failed": "#f85149", "feeler": "#9d7bd8", "local": "#8aa0b4", "info": "#6a7f92",
+                  "link": "#7fd3ff"}      # link = the HOST's own uplink (🧊 ICE netkeep), not a peer
     COLS = ["time", "event", "peer", "role", "tr", "client", "peer height", "net", "address", "note"]
     def __init__(self):
         super().__init__(); v = QtWidgets.QVBoxLayout(self)
@@ -5818,7 +5830,7 @@ class NetLogTab(QtWidgets.QWidget):
         self.info.setStyleSheet("color:#16C784;font-weight:600"); top.addWidget(self.info, 1)
         top.addWidget(QtWidgets.QLabel("show"))
         self.filter = QtWidgets.QComboBox()
-        self.filter.addItems(["all", "connected", "inbound", "disconnect", "failed", "feeler", "local"])
+        self.filter.addItems(["all", "connected", "inbound", "disconnect", "failed", "feeler", "local", "link"])
         self.filter.setToolTip("Filter the table by event type")
         self.filter.currentTextChanged.connect(lambda _: self._render()); top.addWidget(self.filter)
         top.addWidget(QtWidgets.QLabel("fmt"))
@@ -5865,7 +5877,9 @@ class NetLogTab(QtWidgets.QWidget):
     def _on(self, d):
         d = d or {}; self._latest = d
         added = 0
-        for e in sorted(d.get("events", []), key=lambda x: str(x.get("time") or "")):
+        link_src = getattr(self, "link_src", None)          # wired by Main → IceNetKeep.events
+        merged = list(d.get("events", [])) + (list(link_src()) if link_src else [])
+        for e in sorted(merged, key=lambda x: str(x.get("time") or "")):
             key = (e.get("time"), e.get("addr"), e.get("kind"), e.get("peer"))
             if key in self._seen:
                 continue
@@ -6230,8 +6244,9 @@ def etherape_status():
     return (True, f"etherape found: {p}") if p else (False, "etherape not installed — sudo apt install etherape")
 
 
-def etherape_launch(status_cb=None):
-    """Launch EtherApe pre-filtered to ₿itcoin P2P traffic (port 8333). Live capture needs
+def etherape_launch(status_cb=None, iface=None, bpf="port 8333"):
+    """Launch EtherApe pre-filtered (default: ₿itcoin P2P, port 8333; ICE passes LAN filters
+    and a specific interface). Live capture needs
     pcap privileges → pkexec (same escalation pattern as the ICE rfkill wall)."""
     ok, txt = etherape_status()
     if not ok:
@@ -6239,9 +6254,9 @@ def etherape_launch(status_cb=None):
         return
     try:
         # -f = capture filter (BPF). pkexec grants the capture privilege interactively.
-        subprocess.Popen(["pkexec", "etherape", "-f", "port 8333"],
+        subprocess.Popen(["pkexec", "etherape"] + (["-i", iface] if iface and iface != "any" else []) + (["-f", bpf] if bpf else []),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        if status_cb: status_cb("EtherApe launching (BPF filter: port 8333) — authorize in the pkexec prompt")
+        if status_cb: status_cb(f"EtherApe launching ({iface or 'default iface'} · BPF: {bpf or 'none'}) — authorize in the pkexec prompt")
     except Exception as e:
         if status_cb: status_cb(f"EtherApe launch failed: {e}")
 
@@ -6294,6 +6309,8 @@ class IceTab(QtWidgets.QWidget):
         self.netmap_link = None                      # wired by Main → jump-to-Net-Map
         v.addWidget(self._geo_panel())
         self.transport = TransportSwitches("  (shared with ⟲ SPINTRADE)"); v.addWidget(self.transport)
+        self.netkeep = IceNetKeep(); v.addWidget(self.netkeep)                 # persistent link + HARD GATE
+        self.lan = IceLanForensics(lambda: self.netkeep.state); v.addWidget(self.lan)   # kismet·nmap·sober
         v.addWidget(self._evidence_panel())
         v.addWidget(self._precision_panel())
         v.addWidget(self._txmon_panel())
@@ -6749,11 +6766,43 @@ class IceTab(QtWidgets.QWidget):
         self.cap_install.setVisible(not ok)
         self.cap_install.clicked.connect(lambda: self._ice_install("etherape", self.cap_status, self._cap_recheck))
         row.addWidget(self.cap_install)
-        self.cap_launch = QtWidgets.QPushButton("▶ Launch (port 8333 filter)"); self.cap_launch.setEnabled(ok)
-        self.cap_launch.setToolTip("pkexec etherape -f 'port 8333' — live pcap of ₿itcoin P2P traffic, radial traffic-proportional display")
-        self.cap_launch.clicked.connect(lambda: etherape_launch(self.cap_status.setText)); row.addWidget(self.cap_launch)
+        self.cap_launch = QtWidgets.QPushButton("▶ Launch"); self.cap_launch.setEnabled(ok)
+        self.cap_launch.setToolTip("pkexec etherape -i <iface> -f '<filter>' — live pcap, radial traffic-proportional display")
+        self.cap_launch.clicked.connect(self._cap_launch); row.addWidget(self.cap_launch)
         fl.addLayout(row)
+        # the forensic choices: WHICH wire, WHAT on it — presets + a raw BPF line
+        r2 = QtWidgets.QHBoxLayout()
+        l1 = QtWidgets.QLabel("iface"); l1.setStyleSheet("border:0;color:#8aa0b4"); r2.addWidget(l1)
+        self.cap_if = QtWidgets.QComboBox(); self.cap_if.setMinimumWidth(90); r2.addWidget(self.cap_if)
+        l2 = QtWidgets.QLabel("show"); l2.setStyleSheet("border:0;color:#8aa0b4"); r2.addWidget(l2)
+        self.cap_preset = QtWidgets.QComboBox()
+        self.cap_preset.addItems(["₿ P2P only — port 8333", "LAN — our subnet", "LAN non-₿ — subnet and not 8333",
+                                  "everything on the iface", "custom BPF →"])
+        self.cap_preset.setToolTip("BPF capture filter presets. 'LAN non-₿' is the forensic view: every LAN conversation "
+                                   "that is NOT the node's own P2P — what else is talking on the wire the wallet host sits on.")
+        self.cap_preset.currentIndexChanged.connect(self._cap_preset); r2.addWidget(self.cap_preset)
+        self.cap_bpf = QtWidgets.QLineEdit("port 8333"); self.cap_bpf.setPlaceholderText("BPF filter, e.g. net 10.0.0.0/24 and not port 8333")
+        self.cap_bpf.setStyleSheet("font-family:monospace"); r2.addWidget(self.cap_bpf, 1)
+        fl.addLayout(r2)
+        QtCore.QTimer.singleShot(1500, self._cap_ifaces)
         return fr
+    def _cap_ifaces(self):
+        from services import ice_netkeep as N, ice_transport as T
+        names = N.wifi_ifaces() + [n for n, _o in T.ethernet_ifaces()] + ["any"]
+        cur = self.cap_if.currentText()
+        self.cap_if.blockSignals(True); self.cap_if.clear(); self.cap_if.addItems(names)
+        if cur in names: self.cap_if.setCurrentText(cur)
+        self.cap_if.blockSignals(False); self._cap_preset(self.cap_preset.currentIndex())
+    def _cap_preset(self, i):
+        from services import ice_lan as L
+        sub = L.our_subnet(self.cap_if.currentText()) or "192.168.1.0/24"
+        txt = ["port 8333", f"net {sub}", f"net {sub} and not port 8333", "", None][i]
+        if txt is not None: self.cap_bpf.setText(txt)
+        self.cap_bpf.setReadOnly(txt is not None)
+    def _cap_launch(self):
+        etherape_launch(self.cap_status.setText, self.cap_if.currentText() or None, self.cap_bpf.text().strip())
+        from services import history_service as H
+        H.append("ice-capture", tool="etherape", iface=self.cap_if.currentText(), bpf=self.cap_bpf.text().strip())
     def _cap_recheck(self):
         ok, txt = etherape_status()
         self.cap_status.setText(txt)
@@ -6877,6 +6926,322 @@ class ICEShield(QtCore.QObject):
 
 
 ICE_SHIELD = ICEShield()
+
+
+class IceNetKeep(QtWidgets.QFrame):
+    """🔗 ICE netkeep — persistent LAN link + 🚧 Wi-Fi HARD GATE. Thin Qt over
+    services/ice_netkeep.py (Qt-free; also the headless systemd user unit and a CLI).
+    KEEP: a watchdog that pings the gateway every N s, logs each drop to the ICE .history
+    with the wpa_supplicant reason, then retries on a backoff ladder (profile → device →
+    radio → driver, 5 s ×2 to 60 s with jitter) and VERIFIES after restore (gateway ·
+    internet · DNS · Tor SOCKS if Core uses it · Core P2P peers). Fix buttons for the two
+    usual culprits: Wi-Fi power-save and finite autoconnect retries.
+    GATE: beyond rfkill — the driver is UNLOADED, so the interface ceases to exist. Precedence
+    is ICE's: the watchdog pauses itself under AIRGAP or the gate and never fights the wall."""
+    def __init__(self):
+        super().__init__()
+        self.setStyleSheet("QFrame{border:1px solid #0e3d57;border-radius:6px}")
+        from services import ice_netkeep as N
+        self.N = N; self.wd = N.Watchdog(auto=True); self.state = {}; self.events = []; self._busy = False; self._checks = []
+        v = QtWidgets.QVBoxLayout(self)
+        hd = QtWidgets.QLabel("🔗 ICE netkeep — persistent LAN link · 🚧 Wi-Fi HARD GATE (driver off)")
+        hd.setStyleSheet("color:#F7931A;font-weight:700;border:0"); v.addWidget(hd)
+        self.line = QtWidgets.QLabel("link — probing…"); self.line.setWordWrap(True)
+        self.line.setStyleSheet("border:0;font-family:'DejaVu Sans Mono',monospace;color:#d6e3ef"); v.addWidget(self.line)
+        st = QtCore.QSettings("BANKON", "bankon-qt")
+        r1 = QtWidgets.QHBoxLayout()
+        self.keep = QtWidgets.QCheckBox("🔁 keep-alive (watch + auto-reconnect)")
+        self.keep.setChecked(st.value("ice/netkeep", "true") == "true"); self.keep.toggled.connect(self._keep)
+        self.keep.setToolTip("Every N s: ping the gateway. Two misses = a DROP (logged, with the 802.11 reason "
+                             "from wpa_supplicant); then the retry ladder until it is back, then verify.")
+        r1.addWidget(self.keep)
+        self.every = QtWidgets.QSpinBox(); self.every.setRange(3, 60); self.every.setSuffix(" s")
+        self.every.setValue(int(st.value("ice/netkeep_every", 5))); self.every.valueChanged.connect(self._every)
+        r1.addWidget(self.every)
+        b = QtWidgets.QPushButton("↻ reconnect now"); b.clicked.connect(self._reconnect); r1.addWidget(b)
+        b = QtWidgets.QPushButton("⚡ power-save OFF"); b.setObjectName("secondary")
+        b.setToolTip("iw dev <iface> set power_save off NOW (pkexec) + persist: NetworkManager drop-in "
+                     "wifi.powersave=2 and the profile's own powersave=2. iwlwifi + powersave is the usual "
+                     "'inactivity timeout' drop.")
+        b.clicked.connect(self._powersave); r1.addWidget(b)
+        b = QtWidgets.QPushButton("♾ autoconnect ∞"); b.setObjectName("secondary")
+        b.setToolTip("nmcli connection modify <profile> autoconnect yes · autoconnect-retries 0 (= forever) · priority 10")
+        b.clicked.connect(self._forever); r1.addWidget(b); r1.addStretch(1); v.addLayout(r1)
+        r1b = QtWidgets.QHBoxLayout()
+        self.persist = QtWidgets.QCheckBox("📌 persist — systemd user unit (runs without this app)")
+        self.persist.setToolTip("~/.config/systemd/user/bankon-ice-netkeep.service → `ice_netkeep.py --watch`. "
+                                "Same watchdog, same .history. While it is active this panel only OBSERVES, so the two never double-dial.")
+        self.persist.setChecked(N.service_state() is not None); self.persist.toggled.connect(self._persist); r1b.addWidget(self.persist)
+        self.drv = QtWidgets.QCheckBox("🔧 driver reload as last rung")
+        self.drv.setToolTip("Retry ladder: profile → device → radio → driver. The driver rung reloads the kernel module via pkexec "
+                            "(a password prompt) — opt-in, this app only; the headless unit never uses it.")
+        self.drv.setChecked(st.value("ice/netkeep_driver", "false") == "true"); self.drv.toggled.connect(self._drv); r1b.addWidget(self.drv)
+        b = QtWidgets.QPushButton("✔ verify now"); b.setObjectName("secondary")
+        b.setToolTip("gateway · internet · DNS · Tor SOCKS (if Core is configured for it) · Core P2P peers (getnetworkinfo)")
+        b.clicked.connect(self._verify); r1b.addWidget(b); r1b.addStretch(1); v.addLayout(r1b)
+        self.verify_lbl = QtWidgets.QLabel("verify — not yet run"); self.verify_lbl.setWordWrap(True)
+        self.verify_lbl.setStyleSheet("border:0;font-family:'DejaVu Sans Mono',monospace;color:#8aa0b4"); v.addWidget(self.verify_lbl)
+        self.core_lbl = QtWidgets.QLabel(""); self.core_lbl.setWordWrap(True); self.core_lbl.setStyleSheet("border:0;color:#8aa0b4;font-size:10px")
+        v.addWidget(self.core_lbl)
+        r2 = QtWidgets.QHBoxLayout()
+        self.gate_down = QtWidgets.QPushButton("🚧 HARD GATE down — driver OFF"); self.gate_down.setObjectName("danger")
+        self.gate_down.setToolTip("nmcli radio off → device unmanaged → ip link down → rfkill block → modprobe -r <driver + consumers>. "
+                                  "One pkexec prompt. The Wi-Fi interface ceases to exist until you lift the gate.")
+        self.gate_down.clicked.connect(self._gate_down); r2.addWidget(self.gate_down)
+        self.gate_up = QtWidgets.QPushButton("🔌 HARD GATE up — driver ON")
+        self.gate_up.setToolTip("modprobe the remembered modules → rfkill unblock → NetworkManager manages the device again")
+        self.gate_up.clicked.connect(self._gate_up); r2.addWidget(self.gate_up)
+        self.gate_lbl = QtWidgets.QLabel(""); self.gate_lbl.setStyleSheet("border:0;color:#8aa0b4"); self.gate_lbl.setWordWrap(True)
+        r2.addWidget(self.gate_lbl, 1); v.addLayout(r2)
+        self.tally = QtWidgets.QLabel("drops 0 · retries 0"); self.tally.setStyleSheet("border:0;color:#5a6b7b;font-size:10px")
+        self.tally.setWordWrap(True); v.addWidget(self.tally)
+        self._t = QtCore.QTimer(self); self._t.timeout.connect(self.tick); self._t.start(self.every.value() * 1000)
+        self.wd.auto = self.keep.isChecked(); self.wd.allow_driver = self.drv.isChecked()
+        self._core = N.core_settings(); self._core_line()
+        QtCore.QTimer.singleShot(800, self.tick)
+    def _core_line(self):
+        cs = self._core; tor = self.N.tor_state(cs) if cs["tor"] else None
+        if not cs["conf"]:
+            self.core_lbl.setText("Core: no bitcoin.conf found — Tor/P2P compatibility checks off"); return
+        bits = [f"listen={cs['listen'] or '1'}"]
+        if cs["tor"]:
+            bits.append(f"Tor: proxy {cs['proxy'] or '—'} · onion {cs['onion'] or cs['proxy'] or '—'} · SOCKS {'open' if tor['socks_open'] else 'CLOSED'} · service {tor['service'] or '?'}")
+            if cs["onlynet"]: bits.append("onlynet=" + ",".join(cs["onlynet"]))
+            if cs["listenonion"] is not None: bits.append(f"listenonion={cs['listenonion']}")
+            if cs["torcontrol"]: bits.append(f"torcontrol={cs['torcontrol']}")
+        else:
+            bits.append("Tor: not configured (clearnet P2P) — add proxy=127.0.0.1:9050 to bitcoin.conf to route P2P over Tor")
+        if cs["i2psam"]: bits.append(f"i2psam={cs['i2psam']}")
+        self.core_lbl.setText("Core P2P compatibility (bitcoin.conf, read-only): " + " · ".join(bits))
+    # ---- watchdog (runs even when the tab is hidden — that is the point) ----
+    def _keep(self, on):
+        self.wd.auto = on and self.N.service_state() != "active"
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("ice/netkeep", "true" if on else "false")
+    def _drv(self, on):
+        self.wd.allow_driver = on; QtCore.QSettings("BANKON", "bankon-qt").setValue("ice/netkeep_driver", "true" if on else "false")
+    def _every(self, n):
+        self._t.start(n * 1000); QtCore.QSettings("BANKON", "bankon-qt").setValue("ice/netkeep_every", n)
+    def _persist(self, on):
+        if on:
+            ok, msg = self.N.install_service(self.every.value())
+        else:
+            ok, msg = self.N.remove_service()
+        self.tally.setText(("📌 " if ok else "✗ ") + msg); self._keep(self.keep.isChecked())
+        from services import history_service as H; H.append("ice-net", event="persist", on=on, ok=ok, detail=msg)
+    def tick(self):
+        if self._busy: return
+        self._busy = True
+        spawn_fn(self.wd.tick, self._on_tick, lambda _e: setattr(self, "_busy", False))
+    def _on_tick(self, ev):
+        self._busy = False; st = self.wd.state or {}; self.state = st
+        from services import history_service as H
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        unit_writes = self.N.service_state() == "active"       # one writer of evidence: the unit when it acts
+        for e in ev or []:
+            if not unit_writes: H.append("ice-net", **e)
+            note = e["event"] + (" · " + e.get("why", "") if e.get("why") else "") + (" · " + e.get("action", "") if e.get("action") else "") \
+                   + (" · " + e.get("detail", "") if e.get("detail") else "")
+            self.events.append({"time": now, "kind": "link", "addr": st.get("ssid") or st.get("iface") or "", "reason": note, "net": "lan"})
+        self.events = self.events[-500:]
+        if not st.get("present"):
+            self.line.setText("link — " + st.get("state", "no wifi device")); self.line.setStyleSheet("border:0;font-family:monospace;color:#f85149")
+        else:
+            ok = st.get("gw_ok"); col = "#16C784" if ok else "#F7931A" if st.get("airgap") else "#f85149"
+            self.line.setText(f"{st['iface']} ({st.get('driver') or '?'}) · {st['state']} · SSID {st.get('ssid') or '—'} "
+                              f"{st.get('bssid') or ''} ch{st.get('chan') or '?'} {st.get('signal') or 0}% · {st.get('ip') or 'no ip'} "
+                              f"→ gw {st.get('gw') or '—'} {'✓' if ok else '✗'} · power-save {st.get('powersave') or '?'} · profile {st.get('conn') or '—'}")
+            self.line.setStyleSheet(f"border:0;font-family:'DejaVu Sans Mono',monospace;color:{col}")
+        if any(e.get("event") == "verified" for e in ev or []):
+            self._checks = self.wd.verified or []; self._render_verify(None)
+            spawn("getnetworkinfo", lambda ni, _s: self._render_verify(ni), timeout=8)
+        up = f" · up {int(time.time() - self.wd.up_since)//60} min" if self.wd.up_since and self.wd.was_up else ""
+        paused = " · ⏸ paused — the wall has precedence" if self.wd.paused else ""
+        svc = self.N.service_state()
+        if svc == "active" and self.wd.auto:
+            self.wd.auto = False
+        elif svc != "active" and self.keep.isChecked() and not self.wd.auto:
+            self.wd.auto = True
+        who = " · acting: systemd unit (this panel observes)" if svc == "active" else (" · unit " + svc if svc else "")
+        nxt = f" · next retry in {max(0, int(self.wd.next_at - time.time()))} s" if self.wd.was_up is False and self.wd.auto else ""
+        self.tally.setText(f"drops {self.wd.drops} · retries {self.wd.reconnects}{up}{paused}{who}{nxt}"
+                           + (f" · last: {self.wd.last_action}" if self.wd.last_action else ""))
+        g = self.N.hardgate_state(); self.gate_down.setEnabled(not g["down"]); self.gate_up.setEnabled(g["down"])
+        if g["down"] and not self.gate_lbl.text().startswith("HARD GATE"):
+            self.gate_lbl.setText(f"HARD GATE down since {g.get('since')} — {' → '.join(g.get('modules') or [])} unloaded")
+    # ---- verification ----
+    def _verify(self):
+        self.verify_lbl.setText("verify — running…")
+        spawn_fn(lambda: self.N.verify(self._core), self._on_verify, lambda e: self.verify_lbl.setText(f"verify failed: {e}"))
+    def _on_verify(self, checks):
+        self._checks = checks; self._render_verify(None)
+        spawn("getnetworkinfo", lambda ni, _s: self._render_verify(ni), timeout=8)
+    def _render_verify(self, ni):
+        parts = [f"{k} {'✓' if v else '✗' if v is False else 'n/a'} ({d})" for k, v, d in self._checks]
+        if ni:
+            reach = [n["name"] for n in ni.get("networks", []) if n.get("reachable")]
+            parts.append(f"Core P2P: {ni.get('connections', 0)} peers ({ni.get('connections_in', 0)} in / {ni.get('connections_out', 0)} out) · "
+                         f"networkactive={ni.get('networkactive')} · reachable {','.join(reach) or '—'}")
+        else:
+            parts.append("Core P2P: …" if ni is None else "Core P2P: RPC unavailable")
+        bad = any(v is False for _k, v, _d in self._checks)
+        self.verify_lbl.setText("verify — " + " · ".join(parts))
+        self.verify_lbl.setStyleSheet("border:0;font-family:'DejaVu Sans Mono',monospace;color:%s" % ("#F7931A" if bad else "#16C784"))
+    # ---- single tasks ----
+    def _reconnect(self):
+        st = self.state or {}; self.wd.last_action = self.N.reconnect(st.get("conn"), st.get("iface"))
+        self.tally.setText("↻ " + self.wd.last_action); QtCore.QTimer.singleShot(3000, self.tick)
+    def _powersave(self):
+        st = self.state or {}
+        msg = self.N.set_powersave(st.get("iface"), off=True, persist=True, conn=st.get("conn"))
+        self.tally.setText("⚡ " + msg + " — authorize in the pkexec prompt")
+        from services import history_service as H; H.append("ice-net", event="powersave-off", detail=msg)
+        QtCore.QTimer.singleShot(4000, self.tick)
+    def _forever(self):
+        st = self.state or {}; ok = self.N.set_autoconnect_forever(st.get("conn"))
+        self.tally.setText(f"♾ autoconnect forever on '{st.get('conn')}': {'ok' if ok else 'failed (no profile / denied)'}")
+        from services import history_service as H; H.append("ice-net", event="autoconnect-forever", profile=st.get("conn"), ok=ok)
+    def _gate_down(self):
+        iface, mods, steps = self.N.hardgate_plan()
+        if not iface:
+            self.gate_lbl.setText("no Wi-Fi interface present"); return
+        m = QtWidgets.QMessageBox(self); m.setWindowTitle("🚧 ICE HARD GATE")
+        m.setText(f"Take {iface} down and UNLOAD its driver ({' → '.join(mods)})?\n\nThe interface will not exist until you lift the gate.")
+        m.setInformativeText("\n".join("  " + x for x in steps)); m.setStandardButtons(QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel)
+        if m.exec() != QtWidgets.QMessageBox.Ok: return
+        self.gate_lbl.setText("🚧 gating — authorize in the pkexec prompt…"); self.gate_down.setEnabled(False)
+        spawn_fn(self.N.hardgate_down, self._gate_done, lambda e: self.gate_lbl.setText(f"gate failed: {e}"))
+    def _gate_up(self):
+        self.gate_lbl.setText("🔌 lifting the gate — authorize in the pkexec prompt…"); self.gate_up.setEnabled(False)
+        spawn_fn(self.N.hardgate_up, self._gate_done, lambda e: self.gate_lbl.setText(f"lift failed: {e}"))
+    def _gate_done(self, res):
+        ok, msg = res; self.gate_lbl.setText(("✓ " if ok else "✗ ") + msg)
+        self.gate_lbl.setStyleSheet("border:0;color:%s" % ("#16C784" if ok else "#f85149"))
+        from services import history_service as H; H.append("ice-gate", ok=ok, detail=msg)
+        QtCore.QTimer.singleShot(2500, self.tick)
+
+
+class IceLanForensics(QtWidgets.QFrame):
+    """🔎 LAN forensics — simplified Kismet + nmap, read by a sober McAfee. Thin Qt over
+    services/ice_lan.py (survey · census · exposure · posture) and services/ice_tools.py (the
+    one-job tool registry: ifconfig · ping · wavemon · kismet · arp-scan · nmap · tcpdump ·
+    tshark · etherape · darkstat · ssh · sftp · ipfs · opensnitch · ufw — each a single
+    snippet, each runs as itself). Passive probes on refresh; anything loud only on click."""
+    def __init__(self, link_fn):
+        super().__init__()
+        self.setStyleSheet("QFrame{border:1px solid #0e3d57;border-radius:6px}")
+        self._link = link_fn; self._last = None
+        v = QtWidgets.QVBoxLayout(self)
+        hd = QtWidgets.QLabel("🔎 LAN forensics — survey (kismet, simplified) · census (nmap, simplified) · posture (sober)")
+        hd.setStyleSheet("color:#F7931A;font-weight:700;border:0"); v.addWidget(hd)
+        r = QtWidgets.QHBoxLayout()
+        self.verdict = QtWidgets.QLabel("posture: —"); self.verdict.setStyleSheet("border:0;font-size:16px;font-weight:700;color:#8aa0b4")
+        r.addWidget(self.verdict, 1)
+        b = QtWidgets.QPushButton("↻ passive refresh"); b.setToolTip("scan list (no rescan) · ARP table · listeners · 24 h drop log — sends nothing")
+        b.clicked.connect(lambda: self.refresh(False)); r.addWidget(b)
+        b = QtWidgets.QPushButton("👁 survey (rescan)"); b.setToolTip("ask NetworkManager for a fresh 802.11 scan (~3 s, unprivileged)")
+        b.clicked.connect(lambda: self.refresh(True)); r.addWidget(b)
+        v.addLayout(r)
+        self.findings = QtWidgets.QLabel("press ↻ — nothing is probed until you ask")
+        self.findings.setWordWrap(True); self.findings.setTextFormat(QtCore.Qt.RichText)
+        self.findings.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse); self.findings.setStyleSheet("border:0;color:#d6e3ef")
+        v.addWidget(self.findings)
+        self.detail = QtWidgets.QLabel(""); self.detail.setWordWrap(True); self.detail.setStyleSheet("border:0;color:#8aa0b4;font-family:monospace;font-size:10px")
+        self.detail.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse); v.addWidget(self.detail)
+        # ── the tool shelf: one row = one job = one snippet ──
+        from services import ice_tools as T
+        self.T = T
+        self.tbl = QtWidgets.QTableWidget(len(T.TOOLS), 5)
+        self.tbl.setHorizontalHeaderLabels(["tool", "one job", "snippet", "status", ""])
+        self.tbl.verticalHeader().setVisible(False); self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.tbl.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Interactive)   # HD3000 rule
+        self.tbl.setStyleSheet("border:0;font-size:11px"); self.tbl.setMaximumHeight(300)
+        self._btns = {}
+        for i, row in enumerate(T.TOOLS):
+            key, binary, pkg, role, snippet, root, kind = row
+            self.tbl.setItem(i, 0, QtWidgets.QTableWidgetItem(key))
+            self.tbl.setItem(i, 1, QtWidgets.QTableWidgetItem(role))
+            sn = QtWidgets.QTableWidgetItem(snippet); sn.setFont(QtGui.QFont("DejaVu Sans Mono", 9)); sn.setToolTip(snippet)
+            self.tbl.setItem(i, 2, sn)
+            self.tbl.setItem(i, 3, QtWidgets.QTableWidgetItem(""))
+            b = QtWidgets.QPushButton("…"); b.setFixedWidth(84); b.clicked.connect(lambda _c, r_=row: self._act(r_))
+            self.tbl.setCellWidget(i, 4, b); self._btns[key] = b
+        self._tool_status(); self.tbl.resizeColumnsToContents()
+        self.tbl.setColumnWidth(2, min(self.tbl.columnWidth(2), 360))
+        v.addWidget(self.tbl)
+        self.out = QtWidgets.QPlainTextEdit(); self.out.setReadOnly(True); self.out.setMaximumHeight(180)
+        self.out.setStyleSheet("border:1px solid #0e3d57;font-family:monospace;font-size:10px;color:#d6e3ef;background:#05080d")
+        self.out.hide(); v.addWidget(self.out)
+    def _tool_status(self):
+        for i, row in enumerate(self.T.TOOLS):
+            key, binary, pkg = row[0], row[1], row[2]
+            ok, path = self.T.status(binary)
+            it = self.tbl.item(i, 3); it.setText("found" if ok else f"missing ({pkg})")
+            it.setForeground(QtGui.QColor("#16C784" if ok else "#5a6b7b"))
+            self._btns[key].setText("▶ run" if ok else "⬇ install")
+    def _act(self, row):
+        key, binary, pkg, role, snippet, root, kind = row
+        if not self.T.status(binary)[0]:
+            self._install(pkg); return
+        ctx = self._link_ctx(); shown = self.T.render(snippet, ctx)
+        self.out.show(); self.out.setPlainText(f"$ {shown}\n…")
+        texts = []
+        spawn_fn(lambda: self.T.run(row, ctx, texts.append),
+                 lambda full: (self.out.setPlainText(texts[0] if texts else f"$ {shown}\n(launched: {kind})"),
+                               self._evidence(key, shown)),
+                 lambda e: self.out.setPlainText(f"$ {shown}\nfailed: {e}"))
+    def _evidence(self, key, cmd):
+        from services import history_service as H; H.append("ice-tool", tool=key, cmd=cmd)
+    def _install(self, pkg):
+        _pretty, _fam, cmd = os_release()
+        if not cmd:
+            self.out.show(); self.out.setPlainText(f"no known package manager — install {pkg} manually"); return
+        self.out.show(); self.out.setPlainText(f"⬇ installing {pkg} — authorize in the pkexec prompt…")
+        spawn_fn(lambda: subprocess.run(["pkexec"] + cmd + [pkg], capture_output=True, text=True, timeout=600).returncode,
+                 lambda rc: (self.out.setPlainText(f"{pkg}: install finished (rc {rc})"), self._tool_status()),
+                 lambda e: self.out.setPlainText(f"install failed: {e}"))
+    def _link_ctx(self):
+        from services import ice_lan as L
+        st = self._link() or {}
+        return {"iface": st.get("iface") or "wlan0", "subnet": L.our_subnet(st.get("iface")) or "192.168.1.0/24",
+                "gw": st.get("gw") or "", "ssid": st.get("ssid") or ""}
+    # ---- the sober readout ----
+    def refresh(self, rescan=False):
+        from services import ice_lan as L, ice_netkeep as N
+        self.verdict.setText("posture: probing…")
+        def work():
+            st = self._link() or N.link_state(); iface = st.get("iface")   # fresh if the watchdog has not ticked yet
+            aps = L.wifi_survey(iface, rescan=rescan); nb = L.neighbours(iface); new = L.update_baseline(nb)
+            drops = N.recent_drops(24); ls = L.listeners()
+            return aps, nb, new, drops, ls, L.posture(st, aps, nb, new, drops, ls)
+        spawn_fn(work, self._on_data, lambda e: self.verdict.setText(f"posture: probe failed — {e}"))
+    def _on_data(self, data):
+        aps, nb, new, drops, ls, (level, finds) = data; self._last = data
+        col = {"SECURE": "#16C784", "DEGRADED": "#F7931A", "RISK": "#f85149"}[level]
+        self.verdict.setText(f"posture: {level}"); self.verdict.setStyleSheet(f"border:0;font-size:16px;font-weight:700;color:{col}")
+        C = {"info": "#8aa0b4", "warn": "#F7931A", "alert": "#f85149"}
+        self.findings.setText("<br>".join(f"<span style='color:{C[l]}'>●</span> {t} <span style='color:#5a6b7b'>— {a}</span>" for l, t, a in finds)
+                              or "<span style='color:#16C784'>nothing to report</span>")
+        top = "  ".join(f"{'★' if a['in_use'] else '·'}{a['ssid'] or '<hidden>'} {a['bssid']} ch{a['chan']} {a['signal']}% {a['security']}" for a in aps[:6])
+        hosts = "  ".join(f"{n['ip']} {n.get('mac') or '?'}" for n in nb[:8])
+        self.detail.setText(f"survey {len(aps)} BSSIDs: {top or '—'}\ncensus {len(nb)} neighbours (ARP): {hosts or '—'}"
+                            f"\ndrops 24 h: {len(drops)} · listeners: {len(ls)}")
+        from services import history_service as H
+        H.append("ice-lan", posture=level, bssids=len(aps), neighbours=len(nb), new_macs=[n.get('mac') for n in new], drops24=len(drops))
+    def summary_html(self):
+        """For Net Map → 🔬 Advanced → 🧊 ICE · LAN: the same truth, one more surface."""
+        if not self._last:
+            return "open the 🧊 I.C.E. tab and press ↻ — the LAN posture appears here"
+        aps, nb, new, drops, ls, (level, finds) = self._last
+        col = {"SECURE": "#16C784", "DEGRADED": "#F7931A", "RISK": "#f85149"}[level]
+        st = self._link() or {}
+        C = {"info": "#8aa0b4", "warn": "#F7931A", "alert": "#f85149"}
+        return (f"<b style='color:{col};font-size:15px'>LAN posture: {level}</b><br>"
+                f"<b>uplink</b> {st.get('iface') or '—'} · {st.get('state') or '—'} · SSID {st.get('ssid') or '—'} {st.get('signal') or 0}% · "
+                f"{st.get('ip') or '—'} → {st.get('gw') or '—'} · power-save {st.get('powersave') or '?'}<br>"
+                f"<b>survey</b> {len(aps)} BSSIDs · <b>census</b> {len(nb)} neighbours · <b>drops 24 h</b> {len(drops)} · <b>listeners</b> {len(ls)}<br><br>"
+                + "<br>".join(f"<span style='color:{C[l]}'>●</span> {t} <span style='color:#5a6b7b'>— {a}</span>" for l, t, a in finds)
+                + "<br><br><span style='color:#8aa0b4'>Computed in the 🧊 I.C.E. tab from nmcli scan list, ip neigh, ss and the "
+                  "wpa_supplicant journal — nothing leaves the host. EtherApe (ICE → live wire capture) shows the same LAN as a picture.</span>")
 
 
 class TransportSwitches(QtWidgets.QFrame):
@@ -7571,6 +7936,7 @@ class Main(QtWidgets.QMainWindow):
         self.tabs.currentChanged.connect(self.do_refresh)
         # ICE forensics → Net Map cross-link: jump to the map with the peer selected
         self.ice.netmap_link = self._show_peer_on_map
+        self.netlog.link_src = lambda: list(self.ice.netkeep.events)   # host uplink events ride the Net Log
 
         bar = self.addToolBar("main")
         ref = QtWidgets.QPushButton("↻ Refresh"); ref.clicked.connect(self.do_refresh); bar.addWidget(ref)
@@ -7736,7 +8102,9 @@ class Main(QtWidgets.QMainWindow):
         # globe spin-timer + GeoIP work fully stop. The choice is REMEMBERED (default ON).
         QtCore.QSettings("BANKON", "bankon-qt").setValue("tabs/geomap", "true" if on else "false")
         if on:
-            if self.geo is None: self.geo = GeoMapTab()
+            if self.geo is None:
+                self.geo = GeoMapTab()
+                self.geo.advanced.ice_fn = self.ice.lan.summary_html      # 🔬 Advanced → 🧊 ICE · LAN
             i = self.tabs.indexOf(self.map) + 1
             self.tabs.insertTab(i, self.geo, "🌍 Geo Map")
             self.tabs.setCurrentWidget(self.geo)                  # currentChanged → refresh

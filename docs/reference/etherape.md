@@ -27,9 +27,13 @@ code — EtherApe is GTK/pcap; BANKON is PySide6/RPC):
 ## Where it's integrated
 
 - **🖥 Control → External tools**: detect / install hint / launch `pkexec etherape -f 'port 8333'`.
-- **🧊 ICE → Live wire capture**: same launcher, as part of the forensic toolkit — EtherApe
-  shows the actual wire while BANKON shows the node's own accounting (getpeerinfo/getnettotals);
-  agreement between the two is itself forensic evidence.
+- **🧊 ICE → Live wire capture**: the forensic launcher — **interface picker** (Wi-Fi / wired /
+  any) and **BPF presets**: `port 8333` · `net <our subnet>` · **`net <subnet> and not port 8333`**
+  (the LAN *minus* the node's own P2P: what else is talking on the wire the wallet host sits on) ·
+  everything · custom. EtherApe shows the actual wire while BANKON shows the node's own accounting
+  (getpeerinfo/getnettotals); agreement between the two is itself forensic evidence. Each launch is
+  recorded in the ICE `.history` (`kind: ice-capture`). The ICE tool shelf pairs it with `tcpdump`
+  (a 60 s evidence pcap) and `tshark -z conv,ip` (the same conversations as a table).
 
 Difference in vantage point: EtherApe sees **packets on the interface** (including non-Bitcoin
 traffic if unfiltered); BANKON sees **the node's own peer accounting**. Use the BPF filter to
