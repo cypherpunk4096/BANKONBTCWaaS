@@ -636,10 +636,11 @@ app.get('/api/netactivity', async (req, res) => {
   // Circuit-breaker-safe: if RPC is choked during IBD we just skip the enrichment.
   const isoLocal = t => { try { return new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 19); }
                           catch { return ''; } };
-  let peerMap = {}, peerEvents = [], liveOk = false, liveIn = 0, liveOut = 0;
+  let peerMap = {}, peerEvents = [], liveOk = false, liveIn = 0, liveOut = 0, liveStale = false, liveAsOf = null;
   try {
     const pr = await rpcCached('full', 'getpeerinfo', [], null, 4000);
     const pi = Array.isArray(pr) ? pr : (pr && pr.value) || [];   // rpcCached wraps as {value,stale,asOf}
+    liveStale = !!(pr && pr.stale); liveAsOf = (pr && pr.asOf) || null;   // cached fallback → say so
     for (const p of pi) {
       if (p.inbound) liveIn++; else liveOut++;
       const rec = { addr: p.addr, network: p.network, subver: (p.subver || '').replace(/\//g, '') };
@@ -680,32 +681,39 @@ app.get('/api/netactivity', async (req, res) => {
       const addr = (/((?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|\[[0-9a-f:]+\](?::\d+)?|[a-z2-7]{16,60}\.onion(?::\d+)?)/i.exec(line) || [])[1] || '';
       const peer = (/peer=(\d+)/.exec(line) || [])[1] || '';
       let kind = 'info', reason = '';
-      if (/new (outbound|inbound|manual|block-relay|feeler).*peer connected|peer connected/i.test(line)) kind = 'connected';
-      else if (/connect\(\) to .* failed/i.test(line)) kind = 'failed';
-      else if (/disconnecting|disconnected/i.test(line)) kind = 'disconnect';
-      else if (/accepted connection/i.test(line)) kind = 'inbound';
-      else if (/AddLocal|Bound to/i.test(line)) { kind = 'local'; if (addr) local.push(addr); }
-      // connection direction/role: outbound-full-relay | block-relay-only | manual | inbound | feeler
-      const conntype = (/New (outbound-full-relay|block-relay-only|manual|inbound|feeler)/i.exec(line) || [])[1]
-        || (/\((outbound-full-relay|block-relay-only|manual|inbound|feeler)\)/i.exec(line) || [])[1] || '';
-      const transport = (/transport: (v\d)/i.exec(line) || [])[1] || '';         // BIP324 v2 vs legacy v1
+      // Exact v31.0 formats — docs/reference/core-net-activity.md (src/net.cpp · net_processing.cpp · netbase.cpp)
+      if (/New \S+ peer connected/i.test(line)) kind = 'connected';                       // net_processing.cpp:3829
+      else if (/connect\(\) to .* failed|connection attempt to .* timed out/i.test(line)) kind = 'failed';   // netbase.cpp
+      else if (/disconnecting peer=|disconnected/i.test(line)) kind = 'disconnect';         // CNode::DisconnectMsg
+      else if (/connection from .* accepted/i.test(line)) kind = 'inbound';                // net.cpp:1859
+      else if (/connection from .* dropped|connection dropped \(full\)/i.test(line)) kind = 'refused';  // banned/discouraged/full/not accepting
+      else if (/AddLocal|Bound to|Advertising address/i.test(line)) { kind = 'local'; if (addr) local.push(addr); }
+      // connection role (connection_types.cpp): + addr-fetch and private-broadcast (new in v31)
+      const CT = 'outbound-full-relay|block-relay-only|manual|inbound|feeler|addr-fetch|private-broadcast';
+      const conntype = (new RegExp(`New (${CT}) peer connected`, 'i').exec(line) || [])[1]
+        || (new RegExp(`selected (${CT}) connection for eviction`, 'i').exec(line) || [])[1]
+        || (new RegExp(`\\((${CT})\\)`, 'i').exec(line) || [])[1] || '';
+      const transport = (/transport: (v\d|detecting)/i.exec(line) || [])[1] || '';   // BIP324 v2 · legacy v1 · detecting
+      const mappedAs = (/mapped_as=(\d+)/.exec(line) || [])[1] || '';                 // -asmap AS number, when enabled
       const ver = (/version: (\d+)/.exec(line) || [])[1] || '';                  // protocol version (70016 = v31)
       const blocks = (/blocks=(\d+)/i.exec(line) || [])[1] || '';                // peer's tip height at connect
       // human reason for a disconnect or a failed dial
-      if (kind === 'disconnect') reason = (/^\S+\s+(.*?),?\s*disconnect/i.exec(line) || [])[1] || 'disconnecting';
-      else if (kind === 'failed') reason = (/failed (?:after \w+: )?(.*)$/i.exec(line) || [])[1] || 'connect failed';
+      if (kind === 'disconnect') reason = (/^\S+\s+(.*?),?\s*disconnecting/i.exec(line) || [])[1] || 'disconnecting';
+      else if (kind === 'failed') reason = (/failed (?:after \w+: )?(.*)$/i.exec(line) || [])[1]
+        || (/timed out/i.test(line) ? 'timed out' : 'connect failed');
+      else if (kind === 'refused') reason = (/dropped[: ]*\(?([^)]*)\)?/i.exec(line) || [])[1] || 'dropped';
       // backfill address/network/subver from the live peer table, then the session cache
       const pm = (peer && peerMap[peer]) || (peer && PEER_ADDR.get(peer)) || null;
       const finalAddr = addr || (pm && pm.addr) || '';
       const subver = (/\/[^ /]+:[\d.]+\//.exec(line) || [])[0] || (pm && pm.subver) || '';
       return { time: time.replace('T', ' ').replace('Z', ''), kind, addr: finalAddr,
                net: (pm && pm.network) || netOf(finalAddr),
-               peer, conntype, transport, ver, blocks, subver, reason, text: line.slice(20, 200) };
+               peer, conntype, transport, ver, blocks, subver, reason, mappedAs, text: line.slice(20, 200) };
     })
     // keep only rows that carry an address (live peers, failed dials, local binds) or a
     // disconnect (its reason is the value, and its address fills in from the session cache
     // over time). Drops the address-less "connected"/"inbound"/"info" log noise.
-    .filter(e => e.addr || e.kind === 'disconnect' || e.kind === 'failed');
+    .filter(e => e.addr || e.kind === 'disconnect' || e.kind === 'failed' || e.kind === 'refused');
     // the node's own bind addresses repeat on every startup — show each unique local once
     const seenLocal = new Set();
     const deduped = events.filter(e => {
@@ -721,7 +729,7 @@ app.get('/api/netactivity', async (req, res) => {
       !((e.kind === 'connected' || e.kind === 'inbound') && e.peer && liveIds.has(e.peer)));
     const merged = [...peerEvents, ...logEvents]
       .sort((a, b) => String(a.time).localeCompare(String(b.time)));
-    const tally = { connected: 0, failed: 0, disconnect: 0, inbound: 0, feeler: 0, local: 0 };
+    const tally = { connected: 0, failed: 0, disconnect: 0, inbound: 0, refused: 0, feeler: 0, local: 0 };
     const nets = {}, conntypes = {}, transports = { v1: 0, v2: 0 };
     for (const e of merged) {
       if (tally[e.kind] != null) tally[e.kind]++;
@@ -730,9 +738,12 @@ app.get('/api/netactivity', async (req, res) => {
       if (e.transport && transports[e.transport] != null) transports[e.transport]++;
     }
     // livePeers is the AUTHORITATIVE current-connection count (getpeerinfo) — null when RPC
-    // was choked, never a false 0. tally counts log EVENTS over the window, not current peers.
+    // was choked AND nothing is cached, never a false 0. When rpcCached served its cache the
+    // count is CACHED: liveStale=true with liveAsOf (ms) so the UI can say "cached … ago".
+    // tally counts log EVENTS over the window, not current peers.
     res.json({ ok: true, events: merged, livePeers: liveOk ? peerEvents.length : null,
                liveIn: liveOk ? liveIn : null, liveOut: liveOk ? liveOut : null,
+               liveStale, liveAsOf,
                tally, nets, conntypes, transports, local: [...new Set(local)] });
   } catch (e) { res.json({ ok: false, error: String(e.message || e), events: [], tally: {}, local: [] }); }
 });
@@ -1430,7 +1441,8 @@ app.get('/api/system', async (req, res) => {
       } catch {}
     }
   } catch {}
-  res.json({ ok: true, cpuPct, load1: +loadavg()[0].toFixed(2), cores: oscpus().length,
+  res.json({ ok: true, cpuPct, cpuBusyJiffies: dt - di, cpuTotalJiffies: dt,   // exact deltas for the Σ sci surfaces
+    load1: +loadavg()[0].toFixed(2), cores: oscpus().length,
     tempC, tempLabel, memUsedPct: Math.round((1 - freemem() / totalmem()) * 100),
     memTotalGB: +(totalmem() / 1073741824).toFixed(1) });
 });

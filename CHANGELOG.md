@@ -4,6 +4,58 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 **bankon-vault** (`bankon_vault.core.VAULT_VERSION`), **bankon-ord** (`bankon_ord.__version__`),
 **bankonOS installer** (`bankonos/install.sh`).
 
+## 2026-10-26 — Qt shell: one display format (actual ⇄ scientific) · one temperature · link-aware ⇅
+
+- **Σ actual / Σ sci** toolbar switch (`DISPLAY["mode"]`, persisted `display/fmt`): every number the
+  shell shows — the ⇅ chip, the banner's right-hand diagnostics (docks top or bottom), Overview,
+  Control, 🧊 ICE, 📡 Net Log — renders either as **actual** (human units, binary bytes labelled
+  honestly KiB/MiB/GiB, 1-dp temperature) or **scientific** (the exact integer the kernel/RPC
+  returned, grouped, with an ≈ e-notation companion; B/s, bit/s, seconds; 3-dp temperature).
+  Formatters `fmt_bytes · fmt_rate · fmt_bits · fmt_secs · fmt_temp` beside `human_dt`.
+- **One temperature.** `Main.poll_sys` is the single sampler: the hottest `/sys/class/thermal` zone
+  at millidegree resolution, zone named, pushed at the same instant to Overview, Control, the
+  toolbar, the banner and 🧊 ICE (which no longer races it with its own 2 s read). The Console
+  contributes cpu/load/mem only; Console down ≠ blind.
+- **⇅ chip = two truths, labelled.** NODE (Core's `getnettotals`: live Δ, Σ since node start,
+  uptime) and LINK (ICE netkeep: live B/s from kernel counters, PHY Mbit/s + dBm, session time since
+  NM activation, session volume). The `KB/s` label (was 1024-based) is gone; the tooltip lists every
+  row in both notations with its source. `.history` `net` samples carry the link fields too.
+- **ICE netkeep measures:** session time · volume · throughput (+peaks) · PHY rate · signal ·
+  errors/drops; one `sample`/min in `.history`; `drop` events carry the session totals.
+- **Display-accuracy audit applied** (ultracode: 9 auditors → 165 findings → 9 serial fixers, ~150
+  edits across every tab): binary units labelled honestly everywhere (KiB/MiB/GiB, KiB/s — no more
+  "KB" on 1024-based numbers in Overview, Blocks, Indexes, Network, Net Map, Oracle, Control), exact
+  sat amounts via btc18 instead of float repr ('1e-05 ₿' gone), Decimal where dec18/pct18 exist
+  (sync %, fee rates, HHI, block intervals), cached data marked '(cached)' on the banner and the Net
+  Log live-peer count, the Net Log 'time (UTC)' column labelled and ICE link rows converted to UTC,
+  '—' instead of fabricated zeros (signal, PHY rate, pings, heights of -1), the SPINTRADE board's
+  ValueError on a '—' fallback fixed, median computed as a true median, and the Σ toggle re-rendering
+  the visible tab, the ICE netkeep line and the Overview cards at once.
+- **Net Map layout**: two shells instead of one symmetric circle — fast peers (ping ≤ median) on a
+  wide outer ellipse, slow peers on an inner one rotated half a spoke, every other node stepped a
+  notch outward, inner labels under the node, outer labels outward: addresses and client strings
+  have room to read. The legend states the median.
+- **Net Log**: new `refused` kind (Core dropped an inbound: banned / discouraged / full).
+- **ICE extensions — the template** (`docs/ICE-EXTENSIONS.md`): one Qt-free file in
+  `bankon-qt/extensions/` = one panel in the 🧊 ICE tab + a CLI + evidence. Contract and discovery in
+  `services/ice_ext.py` (KEY · TITLE · probe · render · level · ACTIONS · TOOLS · EVERY · ORDER),
+  one generic renderer `extensions/_panel.py` (ExtPanel), `extensions/_template.py` to copy, and two
+  built examples: `dns.py` (dnsguard — resolvers per link, Core-seed resolution, LAN-resolver warning)
+  and `financialmind.py` (integration with FinancialMind.rs: running state, Vite/Anvil/THOT-IPFS
+  surfaces, swarm exposure alert, AIRGAP awareness, egress host check, start/stop).
+- **Core v31 source → display contract** (`docs/reference/core-net-activity.md`): the exact
+  `strprintf` formats Core emits for node activity (connect / inbound accepted / refused / disconnect
+  reasons / failed dials / feeler / anchor / local / v2 transport / PCP) and every `getpeerinfo` field.
+  Console `/api/netactivity` corrected to them: inbound regex was `accepted connection` and could
+  **never** match v31's `connection from … accepted`; timed-out dials now `failed`; new kinds
+  `refused` (banned / discouraged / full); connection types `addr-fetch` + `private-broadcast`
+  (new in v31); transport `detecting`; `mapped_as` captured.
+- Host firewall: `ufw allow 8333/tcp` (v4 + v6) added and logged as ICE evidence — the second wall
+  behind the router forward; Rogers Ignite gateway answers neither UPnP nor NAT-PMP/PCP (Core's
+  own PCP attempts time out in debug.log), so the forward must be set in the Ignite app.
+- Audited: peers "18 (18 out · 0 in)" is correct — Core listens on :8333 (IPv4 + IPv6) but the
+  host sits behind the router's NAT with no port-forward/UPnP, so no inbound reaches it.
+
 ## 2026-10-08 — 🧊 ICE netkeep: persistent LAN link · Wi-Fi HARD GATE · LAN forensics (kismet/nmap, sober)
 
 The laptop's Wi-Fi kept dropping (journal: `iwlwifi` + power-save → `inactivity timeout`,

@@ -9,7 +9,7 @@ so tabs keep showing data while the node is lock-bound during IBD.
 
 Launch via bankon-qt.sh (installs PySide6, forces software rendering for HD 3000).
 """
-import json, math, os, re, socket, subprocess, sys, time, urllib.request, webbrowser
+import json, math, os, re, socket, statistics, subprocess, sys, time, urllib.request, webbrowser
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,8 +43,8 @@ except Exception:                                                 # pragma: no c
 from services.network_view import known_nodes, network_asof
 # Exact-arithmetic scientific formatting (₿TC.oracle / ICE): integer satoshis + Decimal,
 # 18-decimal display, exact expected work from the compact target.
-from decimal import Decimal
-from services.precision import btc18, btc18_html, dec18, pct18, sci_int, work_from_bits, chainwork_int
+from decimal import Decimal, ROUND_CEILING
+from services.precision import SAT_PER_BTC, btc18, btc18_html, dec18, pct18, sci_int, work_from_bits, chainwork_int
 _geo = HAVE_GEOIP   # back-compat flag used by the Geo Map tab
 
 class Worker(QtCore.QThread):
@@ -560,6 +560,7 @@ class OverviewTab(QtWidgets.QWidget):
         split.splitterMoved.connect(self._persist_logsplit)
         self._logbusy = False
         outer.addWidget(split)
+        self._fmt_seen = DISPLAY["mode"]               # Σ actual/sci as last rendered — re-render on flip
         self._verb_known = None                        # last known net-category state (None = unknown)
         self._logtimer = QtCore.QTimer(self); self._logtimer.timeout.connect(self._tick_log); self._logtimer.start(4000)
         QtCore.QTimer.singleShot(700, self._tick_log)
@@ -571,6 +572,8 @@ class OverviewTab(QtWidgets.QWidget):
         QtCore.QTimer.singleShot(500, self._tick_fs)
     def _tick_sync(self):
         if self.isVisible():
+            if DISPLAY["mode"] != self._fmt_seen:       # global Σ toggle flipped → RPC/df cards re-render
+                self._fmt_seen = DISPLAY["mode"]; self.refresh(); self._tick_fs()
             spawn_fn(synctip, self._sync)
             # peers churn faster than the global refresh (default 1 min) — ride this 3s tick
             # so the card tracks getnetworkinfo.connections near-realtime (cheap, warm-cached)
@@ -584,28 +587,30 @@ class OverviewTab(QtWidgets.QWidget):
     def _verified(pct):
         return pct >= 99.99995            # rounds to 100.0000 at 4 decimals → fully verified
     def _paint_sync(self, pct, stale=False):
+        # pct is an exact Decimal (verificationprogress × 100): 4 dp actual, the full RPC value in Σ sci
         done = self._verified(pct)
         self.bar.setMaximum(100000000); self.bar.setValue(int(pct * 1000000))
+        ptxt = f"{pct:.4f}" if DISPLAY["mode"] != "scientific" else f"{pct}"
         self.bar.setFormat("🎉 100.0000% VERIFIED ✓" if done
-                           else f"{pct:.4f}%{' (cached)' if stale else ''}")
-        col = "#F7931A" if done else sync_color(pct)     # 100% verified → celebrate in ₿ orange
+                           else f"{ptxt}%{' (cached)' if stale else ''}")
+        col = "#F7931A" if done else sync_color(float(pct))     # 100% verified → celebrate in ₿ orange
         self.bar.setStyleSheet("QProgressBar{border:1px solid #0e3d57;border-radius:6px;text-align:center;"
                                "background:#070d14;color:#eef3f8;font-weight:%s;} "
                                "QProgressBar::chunk{background:%s;border-radius:5px;}"
                                % ("800" if done else "400", col))
-        self.f["verify %"].setText("💯 100.0000 ✓" if done else f"{pct:.4f}")
+        self.f["verify %"].setText("💯 100.0000 ✓" if done else ptxt)
     def _sync(self, st):
         p = st.get("progress")
         if p is None: return
-        self._paint_sync(p * 100)
+        self._paint_sync(Decimal(str(p)) * 100)
         if st.get("height"): self.f["height"].setText(f"{st['height']:,}")
     def _c(self, c, stale):
-        pct = (c.get("verificationprogress", 0) or 0) * 100
+        pct = Decimal(str(c.get("verificationprogress", 0) or 0)) * 100
         self._paint_sync(pct, stale)
-        synced = (not c.get("initialblockdownload")) and pct >= 99.99
+        synced = (not c.get("initialblockdownload")) and self._verified(pct)   # one 'done' truth per card grid
         self.f["chain"].setText(str(c.get("chain"))); self.f["height"].setText(f"{c.get('blocks',0):,}")
         self.f["headers"].setText(f"{c.get('headers',0):,}")
-        self.f["size on disk"].setText(f"{c.get('size_on_disk',0)/1073741824:.1f} GB")
+        self.f["size on disk"].setText(fmt_bytes(c.get("size_on_disk")))       # exact int bytes → GiB / Σ exact
         self.f["IBD"].setText("● FULL NODE" if synced else "IBD (syncing)")
     def _n(self, n, stale):
         c = n.get("connections")
@@ -623,16 +628,19 @@ class OverviewTab(QtWidgets.QWidget):
         size = m.get("size", 0)
         txt = f"{size:,}"
         if m.get("bytes"):
-            txt += f" · {m['bytes']/1e6:,.2f} MvB"
+            txt += (f" · {int(m['bytes']):,} vB" if DISPLAY["mode"] == "scientific"
+                    else f" · {Decimal(int(m['bytes'])) / Decimal(10**6):,.2f} MvB")
         if m.get("mempoolminfee") is not None:
-            txt += f" · min {Decimal(str(m['mempoolminfee'])) * 100000:,.2f} sat/vB"
+            fee = Decimal(str(m["mempoolminfee"])) * 100000          # ₿/kvB (8 dp) → sat/vB at 0.001 resolution
+            txt += (f" · min {dec18(fee, 1, 'sat/vB')}" if DISPLAY["mode"] == "scientific"
+                    else f" · min {fee.quantize(Decimal('0.001'))} sat/vB")
         self.f["mempool txs"].setText(txt + ("   (cached)" if stale else ""))
         self.f["mempool txs"].setToolTip(
             f"getmempoolinfo (RPC, authoritative):\n"
             f"unconfirmed txs: {size:,}\n"
             f"virtual size: {m.get('bytes', 0):,} vB\n"
             f"RAM usage: {m.get('usage', 0):,} of {m.get('maxmempool', 0):,} B\n"
-            f"total fees waiting: {m.get('total_fee', 0)} ₿\n"
+            f"total fees waiting: {btc18(int((Decimal(str(m.get('total_fee', 0))) * 10**8).to_integral_value()))} ₿\n"
             f"unbroadcast: {m.get('unbroadcastcount', 0)}\n"
             f"blackICE ⛓ tx monitor counts ZMQ ARRIVALS — an event stream, not this set.")
     # ---- datadir diagnostic (external disk ₿ANKON is attached to; works with node down) ----
@@ -641,7 +649,8 @@ class OverviewTab(QtWidgets.QWidget):
             # Console down ≠ blind: the datadir is LOCAL — measure it ourselves as fallback
             spawn_fn(lambda: fetch_json("/api/filesystem?files=1"), self._fill_fs,
                      lambda _e: spawn_fn(self._local_fs, self._fill_fs))
-            spawn_fn(lambda: fetch_json("/api/system"), self._fill_sys)
+            # /api/system is NOT fetched here — Main.poll_sys is the single sampler and pushes
+            # the same reading into _fill_sys so every surface shows one temperature
     @staticmethod
     def _local_fs():
         """Local datadir measurement (same reply shape as the Console's /api/filesystem)."""
@@ -675,19 +684,23 @@ class OverviewTab(QtWidgets.QWidget):
             pass
         return {"ok": True, "realPath": real, "datadir": DATADIR, "local": True,
                 "df": {"size": size, "used": used, "avail": avail,
-                       "pcent": f"{used / size * 100:.0f}%" if size else "?", "source": "statvfs (local)"},
+                       "pcent": f"{-(-(used * 100) // (used + avail))}%" if (used + avail) else "?",   # df Use%: ceil(used/(used+avail))
+                       "source": "statvfs (local)"},
                 "components": comp, "files": files}
     def _fill_sys(self, d):
         if not d or not d.get("ok"): return
         cpu = d.get("cpuPct")
         self.f["CPU %"].setText(f"{cpu:.0f}%" if cpu is not None else "—")
         mem = d.get("memUsedPct")
-        self.f["memory %"].setText(f"{mem:.0f}%  of {d.get('memTotalGB','?')} GB" if mem is not None else "—")
+        kib = d.get("memTotalKiB")                                   # exact kB from /proc/meminfo (poll_sys)
+        tot = fmt_bytes(kib * 1024) if kib else f"{d.get('memTotalGB','?')} GiB"   # Console's value is 2^30-based
+        self.f["memory %"].setText(f"{mem:.0f}%  of {tot}" if mem is not None else "—")
         load, temp = d.get("load1"), d.get("tempC")
+        zone = f" ({d['tempLabel']})" if d.get("tempLabel") else ""
         self.f["load / temp"].setText((f"{load:.2f}" if load is not None else "—")
-                                      + (f"  ·  {temp:.0f}°C" if temp is not None else ""))
+                                      + (f"  ·  {fmt_temp(temp)}{zone}" if temp is not None else ""))
     @staticmethod
-    def _gib(n): return f"{n/1073741824:.1f} GiB" if n else "—"
+    def _gib(n): return fmt_bytes(n) if n is not None else "—"   # exact bytes → GiB (actual) / exact int (Σ sci); 0 → '0 B'
     def _fill_fs(self, d):
         if not d or not d.get("ok"): return
         self._datadir_real = d.get("realPath") or d.get("datadir")
@@ -704,6 +717,7 @@ class OverviewTab(QtWidgets.QWidget):
             self.fsbar.setStyleSheet("QProgressBar{border:1px solid #0e3d57;border-radius:5px;text-align:center;background:#070d14;color:#eef3f8}"
                                      "QProgressBar::chunk{background:%s;border-radius:4px}" % col)
             self.fsbar.setFormat(f"disk {df.get('pcent','?')} · {self._gib(avail)} free of {self._gib(size)}"
+                                 + (f" · {df['source']}" if df.get("source") else "")
                                  + ("  ⚠ FULL — ₿itcoin Core can't write" if full else (" — low" if low else "")))
         c = d.get("components") or {}
         proj = runway_projection(c.get("total"), (d.get("df") or {}).get("avail"))
@@ -716,9 +730,8 @@ class OverviewTab(QtWidgets.QWidget):
         if files is not None:
             self.fsfiles.clear()
             for fi in files:
-                sz = self._gib(fi.get("bytes")) if (fi.get("bytes") or 0) >= 1073741824 else \
-                     (f"{fi['bytes']/1048576:.0f} MiB" if fi.get("bytes") else ("dir" if fi.get("isDir") else "—"))
-                when = datetime.fromtimestamp(fi["mtime"], timezone.utc).strftime("%Y-%m-%d %H:%M") if fi.get("mtime") else ""
+                sz = "dir" if fi.get("isDir") else fmt_bytes(fi.get("bytes"))      # exact st_size; 0 B is real, None is '—'
+                when = datetime.fromtimestamp(fi["mtime"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if fi.get("mtime") else ""
                 it = QtWidgets.QTreeWidgetItem([("📁 " if fi.get("isDir") else "📄 ") + fi["name"], sz, when])
                 if fi.get("isDir"): it.setForeground(0, QtGui.QColor("#00BFFF"))
                 self.fsfiles.addTopLevelItem(it)
@@ -920,7 +933,8 @@ class NodeTab(QtWidgets.QWidget):
         spawn("getblockchaininfo", self._chain, timeout=6)
     def _chain(self, c, stale):
         self.f["headers"].setText(f"{c.get('headers',0):,}")
-        self.f["sync %"].setText(f"{(c.get('verificationprogress',0) or 0)*100:.2f}%")
+        pct = Decimal(str(c.get("verificationprogress", 0) or 0)) * 100     # same quantity + precision as Overview
+        self.f["sync %"].setText(f"{pct:.4f}%" if DISPLAY["mode"] != "scientific" else f"{pct}%")
     def _busy(self, err):
         state = "● booting…" if ("-28" in err or "warm" in err.lower() or "loading" in err.lower()) \
             else "● stopped" if ("refus" in err.lower() or "connect" in err.lower()) else "● validating (busy)"
@@ -1228,10 +1242,9 @@ class BlocksTab(QtWidgets.QWidget):
         hh = self.t.horizontalHeader(); hh.setStretchLastSection(False)
         hh.setSectionsMovable(True); hh.setMinimumSectionSize(60)
         # height / time / txs hug their content; hash absorbs the leftover width (so txs isn't a wide empty column)
-        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        # HD3000 rule: never ResizeToContents MODE on a row-filled table — Interactive + one resize per render
+        hh.setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
         hh.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
-        hh.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
         self.t.setTextElideMode(QtCore.Qt.ElideRight)
         self.t.verticalHeader().setVisible(False); self.t.verticalHeader().setDefaultSectionSize(28)
         self.t.setShowGrid(False); self.t.setAlternatingRowColors(True); self.t.setSortingEnabled(True)
@@ -1248,11 +1261,17 @@ class BlocksTab(QtWidgets.QWidget):
         spawn_fn(lambda: fetch_json(f"/api/recentblocks?n={n}").get("blocks", []), self._blocks)
         spawn_fn(lambda: fetch_json("/api/oracle").get("oracle", {}), self._oracle)
     def _tip(self, c, stale):
-        self.f["chain tip"].setText(f"{c.get('blocks',0):,}")
-        self.besthash.setText("best hash:  " + (c.get('bestblockhash', '') or '—'))
-        mt = c.get("mediantime"); self.f["tip time"].setText(datetime.fromtimestamp(mt, timezone.utc).strftime("%Y-%m-%d %H:%M") if mt else "—")
-        d = c.get("difficulty"); self.f["difficulty"].setText(f"{d:.3e}" if d else "—")
-        self.f["size on disk"].setText(f"{c.get('size_on_disk',0)/1073741824:.1f} GB")
+        c = c if isinstance(c, dict) else {}
+        mark = " (cached)" if stale else ""                      # rpc_cached served its last reply — say so
+        blocks = c.get("blocks")
+        self.f["chain tip"].setText((f"{blocks:,}{mark}") if blocks is not None else "—")
+        self.besthash.setText("best hash:  " + (c.get('bestblockhash', '') or '—') + mark)
+        # tip header time (Core ≥23 `time`); fall back to median-time-past only when `time` is absent
+        t = c.get("time") or c.get("mediantime")
+        self.f["tip time"].setText((datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") + " UTC" + mark) if t else "—")
+        d = c.get("difficulty")                                  # JSON double — repr = shortest round-trip of what Core sent
+        self.f["difficulty"].setText(((repr(float(d)) if DISPLAY["mode"] == "scientific" else f"{d:.3e}") + mark) if d else "—")
+        self.f["size on disk"].setText(fmt_bytes(c.get("size_on_disk")) + (mark if c.get("size_on_disk") is not None else ""))
     def _blocks(self, rb):
         self.t.setSortingEnabled(False); self.t.setRowCount(len(rb))
         for r, b in enumerate(rb):
@@ -1264,11 +1283,13 @@ class BlocksTab(QtWidgets.QWidget):
                 if c == 0: it.setData(QtCore.Qt.UserRole, h)        # stash full hash for the detail view
                 if c == 3: it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)   # numbers right-aligned
                 self.t.setItem(r, c, it)
-        self.t.setSortingEnabled(True)   # column widths handled by header resize modes
+        self.t.setSortingEnabled(True); self.t.resizeColumnsToContents()   # one resize per render (HD3000)
         self.lbl.setText(f"Latest blocks ({len(rb)}) — double-click a block for full detail" if rb
                          else "Latest blocks — accumulating (node validating; tip above is live)")
     def _oracle(self, oc):
-        a = oc.get("avgBlockTimeAllTime"); self.f["avg block time"].setText(f"{a/60:.2f} min" if a else "—")
+        a = oc.get("avgBlockTimeAllTime")
+        self.f["avg block time"].setText((dec18(a, 60, "min") if DISPLAY["mode"] == "scientific"
+                                          else f"{Decimal(str(a)) / 60:.2f} min") if a else "—")
     def _open_detail(self, row, col):
         it = self.t.item(row, 0); h = it.data(QtCore.Qt.UserRole) if it else None
         if not h: return
@@ -1285,6 +1306,13 @@ class BlocksTab(QtWidgets.QWidget):
                 val = b[k]
                 if k in ("time", "mediantime"):
                     val = f"{val}  ({datetime.fromtimestamp(val, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC)"
+                elif k in ("size", "strippedsize") and isinstance(val, int): val = f"{val:,} B"
+                elif k == "weight" and isinstance(val, int): val = f"{val:,} WU"
+                elif k == "chainwork" and DISPLAY["mode"] == "scientific":
+                    val = f"{val}  = {sci_int(chainwork_int(val), 6)} hashes"
+                elif k == "bits" and DISPLAY["mode"] == "scientific":
+                    try: val = f"{val}  → expected work {sci_int(work_from_bits(int(val, 16)), 6)} hashes"
+                    except (TypeError, ValueError): pass
                 lines.append(f"{k:18}: {val}")
         d = QtWidgets.QDialog(self); d.setWindowTitle(f"₿lock {b.get('height','')}"); d.resize(640, 470)
         dl = QtWidgets.QVBoxLayout(d)
@@ -1302,12 +1330,12 @@ class IndexesTab(QtWidgets.QWidget):
     synctip (no cs_main), so it stays live during IBD."""
     def __init__(self):
         super().__init__(); v = QtWidgets.QVBoxLayout(self)
-        self.lbl = QtWidgets.QLabel("<b>Index quality</b> — live"); v.addWidget(self.lbl)
+        self.lbl = QtWidgets.QLabel("<b>Index quality</b> — tip live · heights console cache"); v.addWidget(self.lbl)
         self.bar = QtWidgets.QProgressBar(); self.bar.setMaximum(100000); v.addWidget(self.bar)
         self.crunch = QtWidgets.QLabel("⚙ idle"); v.addWidget(self.crunch)
         self.crunch.setStyleSheet("color:#00BFFF;font-weight:800;font-family:monospace;font-size:13px")
         self.t = QtWidgets.QTableWidget(); self.t.setColumnCount(8)
-        self.t.setHorizontalHeaderLabels(["index", "height", "behind", "% indexed", "rate (blk/min)", "ETA", "size on disk", "status"])
+        self.t.setHorizontalHeaderLabels(["index", "height", "behind", "% indexed", "rate (blk/min, this index)", "ETA", "size on disk", "status"])
         hh = self.t.horizontalHeader(); hh.setSectionResizeMode(QtWidgets.QHeaderView.Interactive); hh.setStretchLastSection(True)
         hh.setMinimumSectionSize(70); self.t.verticalHeader().setVisible(False)
         self.t.verticalHeader().setDefaultSectionSize(28); self.t.setShowGrid(False)
@@ -1385,7 +1413,8 @@ class IndexesTab(QtWidgets.QWidget):
         v.addWidget(cx)
         self._chtimer = QtCore.QTimer(self); self._chtimer.timeout.connect(self._chain_poll); self._chtimer.start(2500)
         v.addStretch()
-        self._tip = 0; self._idx = {}; self._sizes = {}
+        self._tip = 0; self._idx = {}; self._sizes = {}; self._idx_cached = False
+        self._idx_prev = {}; self._idx_rate = {}            # per-index {name: (best_block_height, t)} / measured blk/min
         self._first_tip = 0; self._first_t = 0.0; self._last_tip = 0; self._last_tt = 0.0; self._rate = 0.0
         self._spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"; self._si = 0; self._last_tx = 0; self._crunch_text = "—"; self._was_idx = None
         # live like the blocks: tick every 3s while this tab is visible
@@ -1413,7 +1442,7 @@ class IndexesTab(QtWidgets.QWidget):
             self.crunch.setText("waiting for the node…"); return
         if indexing:                                                  # a block was validated/indexed in the last 6s
             self._si = (self._si + 1) % len(self._spin)
-            self.crunch.setText(f"{self._spin[self._si]}  indexing block #{h:,}   ·   +{dtx:,} tx this block"
+            self.crunch.setText(f"{self._spin[self._si]}  indexing block #{h:,}   ·   +{dtx:,} tx since last poll"
                                 f"   ·   {self._rate:.1f} blk/min   ·   UTXO cache {cache}")
         else:                                                         # at the tip, between blocks — this is healthy
             self.crunch.setText(f"✓  indexed to tip #{h:,}   ·   UTXO cache {cache}   ·   awaiting next block (~10 min)")
@@ -1422,14 +1451,8 @@ class IndexesTab(QtWidgets.QWidget):
         "coinstatsindex": "Instant UTXO-set stats (gettxoutsetinfo): supply, UTXO count, muhash — no full scan.",
         "basic block filter index": "BIP157/158 compact block filters — lets light clients sync privately.",
     }
-    @staticmethod
-    def _fmt_size(n):
-        if not n: return "—"
-        for u in ("B", "KB", "MB", "GB", "TB"):
-            if n < 1024 or u == "TB": return f"{n:.1f} {u}"
-            n /= 1024.0
     def refresh(self):
-        spawn_fn(lambda: fetch_json("/api/indexinfo"), self._setidx)   # FRESH, realtime (indexes + disk sizes)
+        spawn_fn(lambda: fetch_json("/api/indexinfo"), self._setidx)   # console cache of getindexinfo + du sizes (resp.cached)
         spawn_fn(synctip, self._settip)                    # cheap live chain tip (debug.log)
         self._load_recent()                                # refresh the recent-tx list when a new block lands
     def _settip(self, st):
@@ -1445,25 +1468,30 @@ class IndexesTab(QtWidgets.QWidget):
             tx = st.get("tx"); dtx = (tx - self._last_tx) if (tx and self._last_tx and tx >= self._last_tx) else 0
             if tx: self._last_tx = tx
             self._idx_h = h; self._idx_dtx = dtx; self._idx_cache = st.get('cache', '—')
-            sess = h - self._first_tip; ago = int(now - self._last_tt) if self._last_tt else 0
+            sess = max(0, h - self._first_tip); ago = int(now - self._last_tt) if self._last_tt else 0
             prog = st.get("progress")
             # honest states: measured rate → show it; at tip with nothing to do → the index IS
             # complete, say so; otherwise we simply haven't observed an advance yet — not "0.0"
             if self._rate:
-                self.activity.setText(f"activity:  ▲ {self._rate:.1f} blk/min  ·  +{sess:,} indexed since open  ·  last advance {ago}s ago")
+                self.activity.setText(f"activity:  ▲ {self._rate:.1f} blk/min  ·  +{sess:,} blocks validated since open  ·  last advance {ago}s ago")
             elif prog is not None and prog >= 0.9999:
                 self.activity.setText(f"activity:  ✓ index complete — at tip #{h:,}  ·  awaiting next block (~10 min)")
             else:
-                self.activity.setText(f"activity:  measuring…  ·  +{sess:,} indexed since open")
+                self.activity.setText(f"activity:  measuring…  ·  +{sess:,} blocks validated since open")
             bd = (st.get("blockDate") or "—").replace("T", " ").replace("Z", "")
             lt = (st.get("logTime") or ""); lt = lt[11:19] if len(lt) >= 19 else "—"
-            head = f"tip {h:,}  ·  {prog*100:.4f}%  " if prog is not None else f"tip {h:,}  "
+            if prog is not None:
+                pcttxt = pct18(Decimal(str(prog)), 1) if DISPLAY["mode"] == "scientific" else f"{Decimal(str(prog)) * 100:.4f}%"
+                head = f"tip {h:,}  ·  {pcttxt}  "
+            else:
+                head = f"tip {h:,}  "
             self.detail.setText(head + f"·  block date {bd}  ·  tx {st.get('tx') or 0:,}  ·  UTXO cache {st.get('cache','—')}  ·  last UpdateTip {lt}")
         self._render()
     def _setidx(self, resp):
         resp = resp or {}
         self._idx = resp.get("indexes", {}) or {}
         self._sizes = resp.get("sizes", {}) or {}
+        self._idx_cached = bool(resp.get("cached"))        # heights are the console warmer's last snapshot
         self._render()
     # ---- recent-transaction history ----
     def _load_recent(self, force=False):
@@ -1519,20 +1547,21 @@ class IndexesTab(QtWidgets.QWidget):
             return {"error": str(e)}
         vin = tx.get("vin", []); vout = tx.get("vout", [])
         is_cb = any("coinbase" in i for i in vin)
-        out_sum = sum(o.get("value", 0) for o in vout)
+        sats = lambda v: int((Decimal(str(v)) * SAT_PER_BTC).to_integral_value())   # exact integer sats, no float sums
+        out_sum = sum(sats(o.get("value", 0)) for o in vout)
         in_values = [None] * len(vin)
-        in_sum, resolved = 0.0, (not is_cb and len(vin) <= 40)  # bounded: resolve prevouts for a real fee
+        in_sum, resolved = 0, (not is_cb and len(vin) <= 40)    # bounded: resolve prevouts for a real fee
         if resolved:
             for idx, i in enumerate(vin):
                 try:
                     p = rpc("getrawtransaction", [i["txid"], True], timeout=15)
-                    val = p["vout"][i["vout"]].get("value", 0)
+                    val = sats(p["vout"][i["vout"]].get("value", 0))
                     in_values[idx] = val; in_sum += val
                 except Exception:
                     resolved = False; break
         fee = (in_sum - out_sum) if (resolved and not is_cb) else None
         vsize = tx.get("vsize") or tx.get("size") or 0
-        feerate = (fee * 1e8 / vsize) if (fee is not None and vsize) else None
+        feerate = None                                             # rendered from exact fee/vsize in _show_tx
         # block context (height + median time) — one cheap header call
         height = mediantime = None
         if tx.get("blockhash"):
@@ -1557,17 +1586,25 @@ class IndexesTab(QtWidgets.QWidget):
         tx = d["tx"]; vout = tx.get("vout", []); vin = tx.get("vin", []); inv = d.get("in_values", [])
         dlg = QtWidgets.QDialog(self); dlg.setWindowTitle(f"tx {tx.get('txid','')[:16]}…"); dlg.resize(820, 660)
         L = QtWidgets.QVBoxLayout(dlg)
-        # HIGHLIGHTS row
+        # HIGHLIGHTS row — values are exact integer sats; ₿ text is Decimal (8 dp) or btc18 (scientific)
         conf = tx.get("confirmations"); status = ("✓ %d conf" % conf) if conf else "⏳ mempool"
-        hi = [("outputs", f"{d['out_sum']:.8f} ₿"),
-              ("fee", "coinbase" if d["coinbase"] else (f"{d['fee']:.8f} ₿" if d["fee"] is not None else "—")),
-              ("fee rate", f"{d['feerate']:.1f} sat/vB" if d["feerate"] is not None else "—"),
-              ("vsize", f"{tx.get('vsize','?')} vB"), ("in/out", f"{len(vin)} → {len(vout)}"), ("status", status)]
-        hb = QtWidgets.QGridLayout()
-        for i, (k, val) in enumerate(hi):
+        vsz = tx.get("vsize") or tx.get("size") or 0
+        def fbtc(sv, scientific):
+            if sv is None: return "—"
+            return btc18(sv) if scientific else f"{Decimal(int(sv)) / SAT_PER_BTC:.8f}"
+        def frate(fee, scientific):
+            if fee is None or not vsz: return "—"
+            return dec18(fee, vsz, "sat/vB") if scientific else f"{Decimal(int(fee)) / Decimal(int(vsz)):.1f} sat/vB"
+        def hi_vals(scientific):
+            return [("outputs", fbtc(d["out_sum"], scientific) + " ₿"),
+                    ("fee", "coinbase" if d["coinbase"] else (fbtc(d["fee"], scientific) + " ₿" if d["fee"] is not None else "—")),
+                    ("fee rate", frate(d["fee"], scientific) if not d["coinbase"] else "—"),
+                    ("vsize", f"{tx.get('vsize','?')} vB"), ("in/out", f"{len(vin)} → {len(vout)}"), ("status", status)]
+        hb = QtWidgets.QGridLayout(); hv = []
+        for i, (k, val) in enumerate(hi_vals(DISPLAY["mode"] == "scientific")):
             kk = QtWidgets.QLabel(k); kk.setStyleSheet("color:#8aa0b4;font-size:10px")
             vv = QtWidgets.QLabel(str(val)); vv.setStyleSheet("color:#F7931A;font-weight:800;font-family:monospace;font-size:13px")
-            hb.addWidget(kk, 0, i); hb.addWidget(vv, 1, i)
+            hb.addWidget(kk, 0, i); hb.addWidget(vv, 1, i); hv.append(vv)
         L.addLayout(hb)
         # view toggle: Normal ↔ Scientific
         trow = QtWidgets.QHBoxLayout()
@@ -1590,7 +1627,7 @@ class IndexesTab(QtWidgets.QWidget):
                       ("weight", f"{tx.get('weight','?')} WU"),
                       ("SegWit", yn(d.get("segwit"))), ("witness items", d.get("wcount")),
                       ("RBF (BIP125)", yn(d.get("rbf"))),
-                      ("inputs value", f"{d['in_sum']:.8f} ₿" if d.get("in_sum") is not None else "— (unresolved)"),
+                      ("inputs value", fbtc(d["in_sum"], True) + " ₿" if d.get("in_sum") is not None else "— (unresolved)"),
                       ("block median time", datetime.fromtimestamp(mt, timezone.utc).strftime('%Y-%m-%d %H:%M:%S') + " UTC" if mt else "—")]
         sg = QtWidgets.QGridLayout()
         for i, (k, val) in enumerate(sci_fields):
@@ -1622,16 +1659,17 @@ class IndexesTab(QtWidgets.QWidget):
             src = "⛏ coinbase (new coins)" if "coinbase" in i else f"{i.get('txid','')[:20]}…"
             it.setItem(r, 0, QtWidgets.QTableWidgetItem(src)); it.setItem(r, 1, QtWidgets.QTableWidgetItem(str(i.get("vout", ""))))
             iv = inv[r] if r < len(inv) else None
-            it.setItem(r, 2, QtWidgets.QTableWidgetItem(f"{iv:.8f}" if iv is not None else "—"))
+            it.setItem(r, 2, QtWidgets.QTableWidgetItem(fbtc(iv, DISPLAY["mode"] == "scientific")))
             seq = i.get("sequence"); it.setItem(r, 3, QtWidgets.QTableWidgetItem(hex(seq) if isinstance(seq, int) else "—"))
         it.resizeColumnsToContents()
+        sats_of = lambda v: int((Decimal(str(v)) * SAT_PER_BTC).to_integral_value())
         ot = QtWidgets.QTableWidget(); ot.setColumnCount(4); ot.setHorizontalHeaderLabels(["#", "address", "value ₿", "type"])
         ot.setRowCount(len(vout)); ot.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers); ot.verticalHeader().setVisible(False)
         for r, o in enumerate(vout):
             spk = o.get("scriptPubKey", {}); addr = spk.get("address") or (spk.get("type", "") + " (no addr)")
             ot.setItem(r, 0, QtWidgets.QTableWidgetItem(str(o.get("n", r))))
             ot.setItem(r, 1, QtWidgets.QTableWidgetItem(addr))
-            vitem = QtWidgets.QTableWidgetItem(f"{o.get('value', 0):.8f}"); vitem.setForeground(QtGui.QColor("#16C784"))
+            vitem = QtWidgets.QTableWidgetItem(fbtc(sats_of(o.get("value", 0)), DISPLAY["mode"] == "scientific")); vitem.setForeground(QtGui.QColor("#16C784"))
             ot.setItem(r, 2, vitem)
             ot.setItem(r, 3, QtWidgets.QTableWidgetItem(spk.get("type", "")))
         ot.resizeColumnsToContents()
@@ -1646,6 +1684,14 @@ class IndexesTab(QtWidgets.QWidget):
             sci.setVisible(scientific)
             it.setColumnHidden(2, not scientific); it.setColumnHidden(3, not scientific)
             ot.setColumnHidden(3, not scientific)
+            # the combo (or the global toggle) also switches the NUMBERS: 8-dp ₿ ↔ exact 18-dp btc18
+            exact = scientific or DISPLAY["mode"] == "scientific"
+            for lab, (_, val) in zip(hv, hi_vals(exact)): lab.setText(str(val))
+            for r in range(len(vin)):
+                iv = inv[r] if r < len(inv) else None
+                if it.item(r, 2): it.item(r, 2).setText(fbtc(iv, exact))
+            for r, o in enumerate(vout):
+                if ot.item(r, 2): ot.item(r, 2).setText(fbtc(sats_of(o.get("value", 0)), exact))
             it.resizeColumnsToContents(); ot.resizeColumnsToContents()
         mode.currentTextChanged.connect(apply_mode); apply_mode("Normal")
         dlg.exec()
@@ -1716,29 +1762,39 @@ class IndexesTab(QtWidgets.QWidget):
             # so show the live validated tip as its frontier — advances in realtime via debug.log.
             if tip:
                 self.t.setRowCount(1)
-                sz = self._fmt_size(self._sizes.get("txindex"))
-                cells = ["txindex", f"~{tip:,}", "0", "tracking", f"{self._rate:.1f}", "≈ tip", sz, "indexing… (≈ tip)"]
+                sz = fmt_bytes(self._sizes.get("txindex") or None)
+                cells = ["txindex", f"~{tip:,}", "—", "—", "—", "—", sz, "height unknown (getindexinfo pending)"]
                 for c, val in enumerate(cells):
                     it = QtWidgets.QTableWidgetItem(val)
                     if c == 0: it.setToolTip(self.INDEX_META.get("txindex", ""))
                     self.t.setItem(0, c, it)
                 self.t.resizeColumnsToContents()
-                self.bar.setValue(99000); self.bar.setFormat(f"txindex ≈ tip {tip:,} (live; exact height when RPC frees)")
+                self.bar.setRange(0, 0)      # busy/indeterminate — the index height is UNKNOWN, never a fabricated 99 %
+                self.bar.setFormat(f"txindex height unknown — chain tip {tip:,} (live; exact height when RPC frees)")
                 self.lbl.setText(f"<b>Index quality</b> — live · txindex tracking validation (tip {tip:,}) · getindexinfo pending (RPC busy)")
             else:
                 self.lbl.setText("Indexes — waiting for node"); self.t.setRowCount(0); self.bar.setFormat("…")
             return
-        names = sorted(idx.keys()); primary = 0.0
+        names = sorted(idx.keys()); primary = 0.0; primary_txt = None; now = _now()
+        self.bar.setRange(0, 100000)                          # back from busy once real heights exist
         self.t.setRowCount(len(names))
         for r, name in enumerate(names):
             e = idx[name] or {}; bh = e.get("best_block_height", 0); synced = bool(e.get("synced"))
             ref = tip or bh; behind = max(0, ref - bh)
             pct = (bh / ref * 100) if ref else (100.0 if synced else 0.0)
-            if name == "txindex" or not primary: primary = pct
-            cells = [name, f"{bh:,}", f"{behind:,}", f"{pct:.3f}%",
-                     f"{self._rate:.1f}" if behind > 0 else "—",
-                     "—" if synced else self._eta(behind, self._rate),
-                     self._fmt_size(self._sizes.get(name)),
+            pcttxt = pct18(bh, ref) if (ref and DISPLAY["mode"] == "scientific") else f"{pct:.3f}%"
+            if name == "txindex" or not primary: primary = pct; primary_txt = pcttxt
+            # per-index rate: THIS index's best_block_height advance, not the chain's validation rate
+            prev = self._idx_prev.get(name)
+            if prev and bh > prev[0] and (now - prev[1]) >= 2:
+                inst = (bh - prev[0]) / ((now - prev[1]) / 60.0)
+                old = self._idx_rate.get(name); self._idx_rate[name] = inst if not old else 0.6 * old + 0.4 * inst
+            if not prev or bh != prev[0]: self._idx_prev[name] = (bh, now)
+            irate = self._idx_rate.get(name)
+            cells = [name, f"{bh:,}", f"{behind:,}", pcttxt,
+                     (f"{irate:.1f}" if irate else "—") if behind > 0 else "—",
+                     "—" if synced else (self._eta(behind, irate) if irate else "—"),
+                     fmt_bytes(self._sizes.get(name) or None),
                      "synced ✓" if synced else "indexing…"]
             for c, val in enumerate(cells):
                 it = QtWidgets.QTableWidgetItem(val)
@@ -1746,13 +1802,14 @@ class IndexesTab(QtWidgets.QWidget):
                 if c == 7: it.setForeground(QtGui.QColor("#16C784" if synced else "#F7931A"))
                 self.t.setItem(r, c, it)
         self.t.resizeColumnsToContents()
-        self.bar.setValue(int(primary * 1000)); self.bar.setFormat(f"{primary:.3f}% — tip {tip:,}")
+        self.bar.setValue(int(primary * 1000)); self.bar.setFormat(f"{primary_txt or f'{primary:.3f}%'} — tip {tip:,}")
         allsync = all((idx[n] or {}).get("synced") for n in names)
         missing = [k for k in KNOWN if k not in names]
         miss = f"  ·  not enabled: {', '.join(missing)}" if missing else ""
         total_sz = sum(v for v in self._sizes.values() if v)
-        szs = f"  ·  total index disk: {self._fmt_size(total_sz)}" if total_sz else ""
-        self.lbl.setText(f"<b>Index quality</b> — live · {len(names)} index(es) · "
+        szs = f"  ·  total index disk: {fmt_bytes(total_sz)}" if total_sz else ""
+        src = "tip live · heights console cache" if self._idx_cached else "live"
+        self.lbl.setText(f"<b>Index quality</b> — {src} · {len(names)} index(es) · "
                          f"{'all synced' if allsync else 'building'} (tip {tip:,}){szs}{miss}")
         # what each present index enables (hover the index name for the same)
         desc = " · ".join(f"<b>{n}</b>: {self.INDEX_META[n].split(' — ')[0].split(':')[0]}"
@@ -1845,8 +1902,10 @@ class ConsoleTab(QtWidgets.QWidget):
         if not r: return
         cb = "OPEN·backoff" if r.get("circuitOpen") else "closed"
         eff = r.get("effInflight", r.get("maxInflight"))
+        ms = int(r.get("distressMs", 0) or 0)                      # server keeps integer ms — never round it to whole s
+        breaker = f"{ms:,} ms" if DISPLAY["mode"] == "scientific" else (f"{ms} ms" if ms % 1000 else f"{ms // 1000}s")
         self.settings_lbl.setText(
-            f"rage={r.get('rage')}  throttle={eff}/{r.get('maxInflight')} in-flight (adaptive)  breaker={r.get('distressMs',0)/1000:.0f}s [{cb}]"
+            f"rage={r.get('rage')}  throttle={eff}/{r.get('maxInflight')} in-flight (adaptive)  breaker={breaker} [{cb}]"
             f"   ·   inflight={r.get('inflight')} waiting={r.get('waiting')}")
     def _rage_toggled(self, on):
         self.inflight.setValue(32 if on else 4); self.distress.setValue(3 if on else 12)
@@ -1889,6 +1948,12 @@ def peer_diag_lines(p):
     now = _now(); age = now - (p.get("conntime") or now)
     recv = p.get("bytesrecv", 0) or 0; sent = p.get("bytessent", 0) or 0
     svc = p.get("servicesnames"); svc = ", ".join(svc) if isinstance(svc, list) and svc else (p.get("services", "—"))
+    def _ms(v):                                   # pingtime/minping: float s at µs resolution; None/0 = not measured
+        if not v: return "—"
+        return dec18(Decimal(str(v)) * 1000, 1, "") if DISPLAY["mode"] == "scientific" else f"{v * 1000:.1f}"
+    def _h(v):                                    # Core returns -1 for 'no common block/header yet' — not a height
+        try: return "—" if v is None or int(v) < 0 else f"{int(v):,}"
+        except (TypeError, ValueError): return "—"
     return [
         ("address",         p.get("addr", "—")),
         ("local / bind",    p.get("addrlocal") or p.get("addrbind") or "—"),
@@ -1899,16 +1964,16 @@ def peer_diag_lines(p):
         ("protocol ver",    p.get("version", "—")),
         ("services",        svc),
         ("relays txs",      "yes" if p.get("relaytxes") else "no"),
-        ("ping now / min",  f"{(p.get('pingtime',0) or 0)*1000:.0f} / {(p.get('minping',0) or 0)*1000:.0f} ms"),
-        ("↓ recv rate",     f"{recv / max(1.0, age) / 1024.0:.1f} KB/s"),
-        ("↓ received",      f"{recv/1048576:.2f} MiB"),
-        ("↑ sent",          f"{sent/1048576:.2f} MiB"),
-        ("connected for",   _dur(age)),
-        ("their blocks",    p.get("synced_blocks", "—")),
-        ("their headers",   p.get("synced_headers", "—")),
+        ("ping now / min",  f"{_ms(p.get('pingtime'))} / {_ms(p.get('minping'))} ms"),
+        ("↓ avg since connect", fmt_rate(recv / max(1.0, age))),      # lifetime average, not the live B/s
+        ("↓ received",      fmt_bytes(recv)),
+        ("↑ sent",          fmt_bytes(sent)),
+        ("connected for",   fmt_secs(age)),
+        ("their blocks",    _h(p.get("synced_blocks"))),
+        ("their headers",   _h(p.get("synced_headers"))),
         # startingheight was removed from getpeerinfo in Core v31 — presynced_headers is the
         # closest live measure of where this peer's header sync stands before validation
-        ("presynced hdrs",  p.get("presynced_headers", p.get("startingheight", "—"))),
+        ("presynced hdrs",  _h(p.get("presynced_headers", p.get("startingheight")))),
         ("blocks in-flight", len(p.get("inflight") or [])),
         ("manual (addnode)", "yes" if p.get("addnode") else "no"),
     ]
@@ -1925,21 +1990,35 @@ def peer_action(kind, addr, on_done=None, subver=""):
 def peer_rows(peers):
     now = _now(); rows = []
     for p in peers:
-        rate = (p.get("bytesrecv", 0) or 0) / max(1.0, now - (p.get("conntime") or now)) / 1024.0  # ↓ KB/s
+        # lifetime AVERAGE since connect (bytesrecv / connected seconds) — not a live throughput
+        secs = max(1, int(now - (p.get("conntime") or now)))
+        rate = fmt_rate((p.get("bytesrecv") or 0) // secs)      # 'n B/s' exact (scientific) / KiB/s (human)
+        pt = p.get("pingtime")                                   # None = ping not yet measured ≠ 0 ms
+        ping = ("—" if pt is None else
+                f"{int(round(pt * 1e6)):,} µs" if DISPLAY["mode"] == "scientific" else f"{pt * 1000:.1f}")
         rows.append([p.get("addr"), (p.get("subver", "").replace("/", "")), "in" if p.get("inbound") else "out",
-                     f"{(p.get('pingtime',0) or 0)*1000:.0f}", f"{rate:.1f}", p.get("synced_blocks", "—")])
+                     ping, rate, p.get("synced_blocks", "—")])
     return rows
 
 def mp_fill(f, m, d, stale):
     d = d or {}
-    f["txs"].setText(f"{d.get('size',0):,}")
-    f["virtual size"].setText(f"{d.get('bytes',0):,} vB")
+    mark = " (cached)" if stale else ""              # rpc_cached served its last reply — say so on every card
+    f["txs"].setText(f"{d.get('size',0):,}{mark}")
+    f["virtual size"].setText(f"{d.get('bytes',0):,} vB{mark}")
     mx = d.get('maxmempool', 0) or 0
-    f["memory / max"].setText(f"{d.get('usage',0)/1048576:.1f} / {mx/1048576:.0f} MiB")
-    f["min relay fee"].setText(f"{d.get('minrelaytxfee','—')} ₿TC/kvB")
-    f["mempool min fee"].setText(f"{d.get('mempoolminfee','—')} ₿TC/kvB")
-    tf = d.get('total_fee'); f["total fee"].setText(f"{tf} ₿TC" if tf is not None else "—")
-    f["unbroadcast"].setText(f"{d.get('unbroadcastcount',0):,}")
+    f["memory / max"].setText(f"{fmt_bytes(d.get('usage', 0))} / {fmt_bytes(mx)}{mark}")
+    def _fee(v):                                  # Core: ₿/kvB as a JSON number → show sat/vB + the 8-dp ₿ truth, never float repr
+        if v is None: return "—"
+        dv = Decimal(str(v))
+        if DISPLAY["mode"] == "scientific": return f"{dec18(dv * 100000, 1, 'sat/vB')} · {dv:.8f} ₿/kvB"
+        return f"{dv * 100000:,.2f} sat/vB ({dv:.8f} ₿/kvB)"
+    f["min relay fee"].setText(_fee(d.get('minrelaytxfee')) + mark)
+    f["mempool min fee"].setText(_fee(d.get('mempoolminfee')) + mark)
+    tf = d.get('total_fee')
+    sats = int((Decimal(str(tf)) * SAT_PER_BTC).to_integral_value()) if tf is not None else None
+    f["total fee"].setText("—" if sats is None else
+                           (f"{btc18(sats)} ₿" if DISPLAY["mode"] == "scientific" else f"{Decimal(sats) / SAT_PER_BTC:.8f} ₿") + mark)
+    f["unbroadcast"].setText(f"{d.get('unbroadcastcount',0):,}{mark}")
     # fullrbf key is removed in Core v31.1+ (RBF is universal since v28) — absent ≠ unknown
     rbf = d.get("fullrbf")
     f["RBF / loaded"].setText(f"fullrbf={'universal (v28+)' if rbf is None else rbf} · loaded={d.get('loaded','?')}")
@@ -2126,14 +2205,18 @@ class NetworkMapTab(QtWidgets.QWidget):
         for i, r in enumerate(rows):
             a = r.get("addr", "?"); ping = r.get("pingMs")
             on = "🟢" if a in live else "·"
-            it = QtWidgets.QListWidgetItem(f"{'🥇🥈🥉'[i] if i < 3 else f'{i+1:2d}'} {on} {a:<22} {ping if ping is not None else '—':>5} ms  score {r.get('score', 0)}")
+            seen = r.get("seen")                         # index measurement time (epoch s) — the ping is as old as this
+            st = f"  ({human_dt(_now() - seen)} ago)" if seen else "  (age unknown)"
+            it = QtWidgets.QListWidgetItem(f"{'🥇🥈🥉'[i] if i < 3 else f'{i+1:2d}'} {on} {a:<22} {ping if ping is not None else '—':>5} ms  score {r.get('score', 0)}{st}")
             it.setData(QtCore.Qt.UserRole, a)
             if i < 3: it.setForeground(QtGui.QColor("#F7931A"))
             self.win_list.addItem(it)
         if not rows:
             peers = sorted((p for p in self._peers or [] if p.get("minping")), key=lambda p: p["minping"])[:8]
             for i, p in enumerate(peers):
-                it = QtWidgets.QListWidgetItem(f"{i+1:2d} 🟢 {p.get('addr',''):<22} {p['minping']*1000:5.0f} ms  (live ping)")
+                pt = p.get("pingtime") or p["minping"]       # current RTT when measured, else the best-ever (min) RTT
+                ms = f"{pt * 1000:.3f}" if DISPLAY["mode"] == "scientific" else f"{pt * 1000:.1f}"
+                it = QtWidgets.QListWidgetItem(f"{i+1:2d} 🟢 {p.get('addr',''):<22} {ms:>8} ms  ({'live' if p.get('pingtime') else 'min'} ping)")
                 it.setData(QtCore.Qt.UserRole, p.get("addr")); self.win_list.addItem(it)
             if not peers: self.win_list.addItem("no measurements yet — enable ⚡ prefer fastest (Network tab)")
     def _fill_favs(self, d):
@@ -2148,8 +2231,9 @@ class NetworkMapTab(QtWidgets.QWidget):
         self.ban_list.clear()
         for b in rows or []:
             a = b.get("address", "")
-            until = datetime.fromtimestamp(b.get("banned_until", 0), timezone.utc).strftime("%m-%d %H:%M")
-            it = QtWidgets.QListWidgetItem(f"🚫 {a:<22} until {until}")
+            bu = b.get("banned_until", 0) or 0; left = int(bu - _now())
+            until = f"in {fmt_secs(left)}" if left > 0 else "expired"
+            it = QtWidgets.QListWidgetItem(f"🚫 {a:<22} {until} ({datetime.fromtimestamp(bu, timezone.utc):%Y-%m-%d %H:%M} UTC)")
             it.setData(QtCore.Qt.UserRole, a); it.setForeground(QtGui.QColor("#f85149")); self.ban_list.addItem(it)
         self.lists.setTabText(2, f"🚫 banned ({self.ban_list.count()})")
     def _list_promote(self, addr, on):
@@ -2186,15 +2270,15 @@ class NetworkMapTab(QtWidgets.QWidget):
     def _fitview(self):
         if self.scene.items():
             self.view.fitInView(self.scene.itemsBoundingRect().adjusted(-60, -40, 60, 40), QtCore.Qt.KeepAspectRatio)
-    @staticmethod
-    def _fmt_rate(bps):
-        for unit, div in (("MB/s", 1e6), ("KB/s", 1e3)):
-            if bps >= div: return f"{bps / div:.1f} {unit}"
-        return f"{bps:.0f} B/s"
     def _settot(self, d, stale):
         if not d: return
+        if stale:                                   # cached copy: never learn a rate from it — mark, keep the last live figure
+            cur = self.speed.text()
+            if "(cached)" not in cur: self.speed.setText(cur + " <span style='color:#8aa0b4'>(cached)</span>")
+            return
         import time
-        now = time.monotonic()
+        # getnettotals.timemillis is the node's own sample clock — the honest divisor for the delta
+        now = (d.get("timemillis") or 0) / 1000.0 or time.monotonic()
         if self._tot_prev:
             pr, ps, pt = self._tot_prev
             dt = max(0.001, now - pt)
@@ -2202,14 +2286,16 @@ class NetworkMapTab(QtWidgets.QWidget):
                               max(0, d.get("totalbytessent", 0) - ps) / dt)
         self._tot_prev = (d.get("totalbytesrecv", 0), d.get("totalbytessent", 0), now)
         ri, ro = self._tot_rate
-        self.speed.setText(f"<span style='color:#F7931A'>⬇ in {self._fmt_rate(ri)}</span> · "
-                           f"<span style='color:#16C784'>⬆ out {self._fmt_rate(ro)}</span>")
+        self.speed.setText(f"<span style='color:#F7931A'>⬇ in {fmt_rate(ri)}</span> · "
+                           f"<span style='color:#16C784'>⬆ out {fmt_rate(ro)}</span>")
     def _setni(self, ni, stale): self._ni = ni or {}; self._redraw()
     def _setknown(self, nodes): self._known = nodes or []; self._redraw()
     def _setpeers(self, peers, stale):
         import time
         now = time.monotonic()
-        for p in peers or []:                       # per-peer live B/s from deltas between polls
+        # a cached (stale) sample carries OLD byte counts: learning a delta from it would inflate the
+        # next live rate, so leave self._rates/_prev untouched and let the scene say '· cached'
+        for p in ([] if stale else peers or []):     # per-peer live B/s from deltas between polls
             a = p.get("addr")
             prev = self._prev.get(a)
             if prev:
@@ -2217,9 +2303,10 @@ class NetworkMapTab(QtWidgets.QWidget):
                 self._rates[a] = (max(0, p.get("bytesrecv", 0) - prev[0]) / dt,
                                   max(0, p.get("bytessent", 0) - prev[1]) / dt)
             self._prev[a] = (p.get("bytesrecv", 0), p.get("bytessent", 0), now)
-        live = {p.get("addr") for p in peers or []}
-        self._rates = {a: r for a, r in self._rates.items() if a in live}
-        self._prev = {a: s for a, s in self._prev.items() if a in live}
+        if not stale:
+            live = {p.get("addr") for p in peers or []}
+            self._rates = {a: r for a, r in self._rates.items() if a in live}
+            self._prev = {a: s for a, s in self._prev.items() if a in live}
         self._peers = peers or []; self._pstale = bool(stale)
         if self._sel:                                          # keep the open diagnostics panel live
             fresh = next((p for p in self._peers if p.get("addr") == self._sel.get("addr")), None)
@@ -2334,7 +2421,7 @@ class NetworkMapTab(QtWidgets.QWidget):
                 lbl = getattr(self, "_explore_ratelbl", None)
                 if lbl is not None:
                     try:
-                        lbl.setText(f"▼ {self._rate_s(ri)}   ▲ {self._rate_s(ro)}"
+                        lbl.setText(f"▼ {fmt_rate(ri)}   ▲ {fmt_rate(ro)}"
                                     if (ri or ro) else "link idle")
                     except RuntimeError:
                         pass                                     # scene rebuilt under us
@@ -2505,11 +2592,6 @@ class NetworkMapTab(QtWidgets.QWidget):
         return 0.0 if bps <= 0 else min(1.0, math.log10(1.0 + bps) / 6.0)
 
     @staticmethod
-    def _rate_s(bps):
-        if bps >= 1048576: return f"{bps / 1048576:.1f} MB/s"
-        if bps >= 1024: return f"{bps / 1024:.1f} KB/s"
-        return f"{bps:.0f} B/s"
-    @staticmethod
     def _traffic_color(frac):
         # EtherApe-style spectrum: blue (idle) → green (busy) → orange (hot)
         frac = max(0.0, min(1.0, frac))
@@ -2553,7 +2635,7 @@ class NetworkMapTab(QtWidgets.QWidget):
                 self._cloud_items.append((e, tx, ln))
             self._layout_cloud()                                      # position immediately — no blank frame
             if not self._user_zoom:
-                self.view.fitInView(QtCore.QRectF(-300, -260, 600, 520), QtCore.Qt.KeepAspectRatio)
+                self.view.fitInView(QtCore.QRectF(-440, -290, 880, 580), QtCore.Qt.KeepAspectRatio)
             return
         peers = self._peers or []; stale = self._pstale; n = max(1, len(peers)); R = 250
         pyramid = getattr(self, "_layout", "radial") == "pyramid"
@@ -2583,14 +2665,25 @@ class NetworkMapTab(QtWidgets.QWidget):
                 rows.setdefault(rowno[rank], []).append(idx)
             tiers = [(c0y + 150 + rn * 130, idxs) for rn, idxs in sorted(rows.items())]
         else:
-            # EtherApe-style ranking on the ring: busiest peer at 12 o'clock, then clockwise
-            # by traffic rank — position now carries meaning instead of arrival order
-            order = sorted(range(len(peers)),
-                           key=lambda i: -(peers[i].get('bytesrecv', 0) + peers[i].get('bytessent', 0)))
-            pos = [None] * len(peers)
-            for rank, idx in enumerate(order):
-                ang = -math.pi / 2 + 2 * math.pi * rank / n
-                pos[idx] = (R * math.cos(ang), R * math.sin(ang))
+            # TWO SHELLS, neither a symmetric circle: FAST peers (ping ≤ median) ride the wide OUTER
+            # ellipse, SLOW peers the inner one. Every other node on a shell steps a notch further
+            # out, and the inner shell is rotated half a spoke, so address + client labels get room
+            # to read. Within a shell: EtherApe ranking — busiest at 12 o'clock, then clockwise.
+            pings = sorted(p.get("pingtime") for p in peers if p.get("pingtime") is not None)
+            med = pings[len(pings) // 2] if pings else None
+            fast = [i for i, p in enumerate(peers)
+                    if med is None or (p.get("pingtime") is not None and p["pingtime"] <= med)]
+            slow = [i for i in range(len(peers)) if i not in fast]
+            pos = [None] * len(peers); self._inner = set(slow); self._shells = (len(fast), len(slow), med)
+            def shell(idxs, A, B, phase):
+                order = sorted(idxs, key=lambda i: -(peers[i].get('bytesrecv', 0) + peers[i].get('bytessent', 0)))
+                m = max(1, len(order))
+                for rank, idx in enumerate(order):
+                    ang = -math.pi / 2 + phase + 2 * math.pi * rank / m
+                    k = 1.0 + (0.12 if rank % 2 else 0.0)                 # stagger neighbours
+                    pos[idx] = (A * k * math.cos(ang), B * k * math.sin(ang))
+            shell(fast, 310, 205, 0.0)
+            shell(slow, 160, 108, math.pi / max(1, len(slow)))     # half-spoke phase: between outer spokes
         # faint outer cloud = every node our addrman knows (the "all nodes" backdrop)
         if self._known:
             step = max(1, len(self._known) // 240)
@@ -2602,15 +2695,15 @@ class NetworkMapTab(QtWidgets.QWidget):
                     cy = c0y + 170 + (len(pos) and max(py for _px, py in pos) - c0y or 300) + 60 + (i % 7) * 12
                 else:
                     ang = 2 * math.pi * (i * 0.61803398875 % 1.0)   # golden-angle scatter
-                    rr = CR + (i % 7) * 6
-                    cx, cy = rr * math.cos(ang), rr * math.sin(ang)
+                    rr = (i % 7) * 6                                  # beyond the outer shell, same ellipse
+                    cx, cy = (CR + 50 + rr) * math.cos(ang), (CR * 0.66 + rr) * math.sin(ang)
                 self.scene.addEllipse(cx - 1.3, cy - 1.3, 2.6, 2.6, QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(QtGui.QColor(90, 150, 180, 90)))
         # pyramid tier separators + per-tier legend: each row is a traffic rank band — label it
         for _ti, (ty, idxs) in enumerate(tiers):
             tw2 = 150 * (_ti + 1) / 2 + 90
             _sep = self.scene.addLine(-tw2, ty + 58, tw2, ty + 58, QtGui.QPen(QtGui.QColor(20, 64, 92, 110), 1, QtCore.Qt.DashLine))
             _tot = sum(peers[i].get("bytesrecv", 0) + peers[i].get("bytessent", 0) for i in idxs)
-            _lt = self.scene.addSimpleText(f"tier {_ti + 1} · {len(idxs)} peers · Σ {_tot / 1048576:.1f} MiB")
+            _lt = self.scene.addSimpleText(f"tier {_ti + 1} · {len(idxs)} peers · Σ {fmt_bytes(_tot)}")
             _lt.setBrush(QtGui.QColor("#5a6b7b")); _lt.setScale(0.7); _lt.setPos(tw2 + 8, ty - 6)
         # our node — accurate name + LIVE aggregate throughput (getnettotals deltas): the orange ▼
         # figure is exactly what flows INTO this node, green ▲ exactly what leaves. At the pyramid
@@ -2621,10 +2714,10 @@ class NetworkMapTab(QtWidgets.QWidget):
         t.setPos(c0x - t.boundingRect().width() * 0.95 / 2, c0y - 30 - t.boundingRect().height() * 0.95 if pyramid else c0y + 32)
         tin, tout = self._tot_rate or (0.0, 0.0)
         ry = (c0y + 34) if pyramid else (c0y + 32 + t.boundingRect().height() * 0.95)
-        ti = self.scene.addSimpleText(f"▼ in  {self._rate_s(tin)}")
+        ti = self.scene.addSimpleText(f"▼ in  {fmt_rate(tin)}")
         ti.setBrush(QtGui.QColor("#F7931A")); ti.setScale(0.85)
         ti.setPos(c0x - ti.boundingRect().width() * 0.85 - 4, ry)
-        to = self.scene.addSimpleText(f"▲ out {self._rate_s(tout)}")
+        to = self.scene.addSimpleText(f"▲ out {fmt_rate(tout)}")
         to.setBrush(QtGui.QColor("#16C784")); to.setScale(0.85); to.setPos(c0x + 4, ry)
         maxt = max([(p.get('bytessent', 0) + p.get('bytesrecv', 0)) for p in peers] or [1]) or 1
         maxr = max([p.get('bytesrecv', 0) for p in peers] or [1]) or 1
@@ -2649,11 +2742,11 @@ class NetworkMapTab(QtWidgets.QWidget):
             # live per-link rate labels on active links (midpoint, direction-coloured)
             mx, my = c0x + dx * 0.55, c0y + dy * 0.55
             if ri >= 256:
-                lr = self.scene.addSimpleText("▼ " + self._rate_s(ri))
+                lr = self.scene.addSimpleText("▼ " + fmt_rate(ri))
                 lr.setBrush(QtGui.QColor("#F7931A")); lr.setScale(0.68)
                 lr.setPos(mx + ox * 4 - 20, my + oy * 4 - 12)
             if ro >= 256:
-                ls = self.scene.addSimpleText("▲ " + self._rate_s(ro))
+                ls = self.scene.addSimpleText("▲ " + fmt_rate(ro))
                 ls.setBrush(QtGui.QColor("#16C784")); ls.setScale(0.68)
                 ls.setPos(mx - ox * 4 - 20, my - oy * 4 + 4)
             # EtherApe idiom: node DIAMETER breathes with LIVE B/s (log scale), lifetime share
@@ -2670,7 +2763,9 @@ class NetworkMapTab(QtWidgets.QWidget):
             lbl.setDefaultTextColor(QtGui.QColor("#FFD37A") if selected else QtGui.QColor("#d6e3ef")); lbl.setScale(0.75)
             if pyramid:
                 lbl.setPos(x - lbl.boundingRect().width() * 0.75 / 2, y + r + 2)
-            else:
+            elif i in getattr(self, "_inner", ()):                 # inner (slow) shell: label under the node
+                lbl.setScale(0.65); lbl.setPos(x - lbl.boundingRect().width() * 0.65 / 2, y + r + 1)
+            else:                                                   # outer (fast) shell: label outward
                 lbl.setPos(x + (12 if dx >= 0 else -110), y - 8)
         # Log-based connection ACTIVITY ring — shows the node dialing peers even when getpeerinfo is
         # RPC-choked, so the map is never empty during IBD. connected=green · failed=red · inbound=blue.
@@ -2696,7 +2791,9 @@ class NetworkMapTab(QtWidgets.QWidget):
             self.info.setText(f"Network map (topology view — positions are not geographic) — {len(peers)} peers · {cloud} · "
                               f"orange comets = live data IN (peer→node) · green comets = data OUT · "
                               f"brightness = link quality (ping) · "
-                              f"gold ring = ★favourite · wheel = zoom · click a node{' · cached' if stale else ''}")
+                              f"gold ring = ★favourite · outer shell = fast (ping ≤ median"
+                              f"{(' %.0f ms' % (self._shells[2] * 1000)) if getattr(self, '_shells', None) and self._shells[2] else ''}) · "
+                              f"inner = slow · wheel = zoom · click a node{' · cached' if stale else ''}")
         elif acts:
             nc = sum(1 for e in acts if e['kind'] == 'connected'); nf = sum(1 for e in acts if e['kind'] == 'failed')
             self.info.setText(f"Network map — peer RPC busy (IBD); showing live connection activity from the log: "
@@ -3109,11 +3206,16 @@ class AdvancedGeoWidget(QtWidgets.QWidget):
                 bound = max(0.1, d / 100.0)               # RTT ms at ~200,000 km/s in fiber
                 ping = p["pingtime"] * 1000
                 rows.append((p.get("addr"), f"{g.get('city') or ''} {flag(g['iso'])}".strip(),
-                             d, bound, ping, min(1.0, bound / ping) if ping else 0.0))
+                             d, bound, ping, bound / ping if ping else 0.0))      # raw: >1 means geo is wrong
         # ── 🩺 health verdicts ──
-        pings.sort()
-        med = pings[len(pings) // 2] if pings else None
+        med = statistics.median(pings) if pings else None          # true median (mean of the middle pair when even)
+        sci = DISPLAY["mode"] == "scientific"
+        med_s = None if med is None else (f"{med:.3f}" if sci else f"{med:.1f}")
         hhi_c, hhi_a = self._hhi(cc), self._hhi(asns)
+        def _hhi_s(c):                               # Σ(vᵢ/n)² is an exact rational of integer counts
+            n = sum(c.values()); num = sum(v * v for v in c.values())
+            if not n: return "—"
+            return dec18(num, n * n) if sci else f"{num / (n * n):.3f}"
         def risk(h):
             return ("<span style='color:#16C784'>diverse</span>" if h < 0.2 else
                     "<span style='color:#F7931A'>concentrated</span>" if h < 0.4 else
@@ -3123,14 +3225,14 @@ class AdvancedGeoWidget(QtWidgets.QWidget):
         net_mix = " · ".join(f"{k} {n}" for k, n in nets.most_common()) or "—"
         self.health.setText(
             f"<b style='color:#F7931A'>peers</b> {len(peers)} ({len(peers) - inn} out · {inn} in) · "
-            f"{located} located · median ping {med:.0f} ms<br>" if med is not None else
+            f"{located} located · median ping {med_s} ms<br>" if med is not None else
             f"<b style='color:#F7931A'>peers</b> {len(peers)} ({len(peers) - inn} out · {inn} in) · "
             f"{located} located<br>")
         self.health.setText(self.health.text() +
             f"<b>countries</b> {len(cc)} — {top_c}<br>"
-            f"<b>country concentration</b> HHI {hhi_c:.2f} → {risk(hhi_c)}<br>"
+            f"<b>country concentration</b> HHI {_hhi_s(cc)} → {risk(hhi_c)}<br>"
             f"<b>ASNs</b> {len(asns)} — {top_a}<br>"
-            f"<b>ASN concentration</b> HHI {hhi_a:.2f} → {risk(hhi_a)}<br>"
+            f"<b>ASN concentration</b> HHI {_hhi_s(asns)} → {risk(hhi_a)}<br>"
             f"<b>transports</b> {net_mix}<br><br>"
             "<span style='color:#8aa0b4'>Eclipse attacks begin with a homogeneous peer set: "
             "if one country or one network operator carries most of your connections, that party "
@@ -3141,7 +3243,9 @@ class AdvancedGeoWidget(QtWidgets.QWidget):
         rows.sort(key=lambda r: r[5])                     # worst efficiency first — the news
         self.lat_tbl.setRowCount(len(rows))
         for i, (addr, loc, d, bound, ping, eff) in enumerate(rows):
-            vals = [addr, loc, f"{d:,.0f} km", f"{bound:,.1f} ms", f"{ping:,.0f} ms", f"{eff * 100:.0f}%"]
+            eff_s = (pct18(Decimal(str(bound)), Decimal(str(ping))) if sci else f"{eff * 100:.1f}%") + \
+                    (" ⚠ faster than light (geo?)" if eff > 1.0 else "")
+            vals = [addr, loc, f"{d:,.0f} km", f"{bound:,.1f} ms", (f"{ping:.3f} ms" if sci else f"{ping:,.1f} ms"), eff_s]
             for j, s in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(s)
                 if j == 5:
@@ -3227,12 +3331,17 @@ class PriceOverlay(DragCard):
         qp.setPen(QtGui.QColor("#3a4b5c")); qp.drawText(w - 14, h - 5, "⇲")   # resize grip
         f = qp.font()
         spot, sat = self._spot if self._spot else (None, None)
+        def _usd(v):                                 # the quote's cents are real: 2 dp human, full decimal text scientific
+            dv = Decimal(str(v))
+            return f"${dv:,}" if DISPLAY["mode"] == "scientific" else f"${dv:,.2f}"
         f.setPointSize(14); f.setBold(True); qp.setFont(f); qp.setPen(QtGui.QColor("#F7931A"))
         qp.drawText(QtCore.QRectF(10, 4, w - 20, 24), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
-                    f"₿ ${spot:,.0f}" if spot else "₿ price …")
+                    f"₿ {_usd(spot)}" if spot else "₿ price …")
         f.setPointSize(8); f.setBold(False); qp.setFont(f); qp.setPen(QtGui.QColor("#8aa0b4"))
-        sub = (self._err or "CoinGecko free tier · casual hourly poll · marked on the hour"
-               + (f" · updated {self._tzfmt(sat)}" if sat else ""))
+        # the quote's age always travels with it — on a fetch failure the old price stays on screen
+        age_s = f" · {'last' if self._err else 'updated'} {self._tzfmt(sat)}" if sat else ""
+        if sat and time.time() - sat > 3900: age_s += " (stale)"
+        sub = (self._err or "CoinGecko free tier · casual hourly poll · marked on the hour") + age_s
         qp.drawText(QtCore.QRectF(10, 26, w - 20, 14), QtCore.Qt.AlignLeft, sub[:96])
         s = self._series[-25:]
         if len(s) < 2:
@@ -3246,7 +3355,7 @@ class PriceOverlay(DragCard):
         qp.setPen(QtGui.QColor("#5a7891"))
         for i, (ts, _v) in enumerate(s):
             if (ts // 3600) % 4 == 0:
-                qp.drawText(int(xof(i)) - 14, h - 6, self._tzfmt(ts, "%H:00"))
+                qp.drawText(int(xof(i)) - 14, h - 6, self._tzfmt(ts, "%H:%M"))     # real minutes: half-hour zones
         line = QtGui.QPainterPath(); line.moveTo(xof(0), yof(s[0][1]))
         for i, (_ts, v) in enumerate(s[1:], 1): line.lineTo(xof(i), yof(v))
         qp.setPen(QtGui.QPen(QtGui.QColor("#F7931A"), 1.6)); qp.setBrush(QtCore.Qt.NoBrush)
@@ -3258,10 +3367,11 @@ class PriceOverlay(DragCard):
         qp.setBrush(QtGui.QBrush(QtGui.QColor("#16C784")))
         qp.drawEllipse(QtCore.QPointF(xof(len(s) - 1), yof(s[-1][1])), 3.2, 3.2)
         qp.setPen(QtGui.QColor("#16C784"))
-        qp.drawText(int(min(xof(len(s) - 1) - 52, w - 64)), int(yof(s[-1][1])) - 6, f"${s[-1][1]:,.0f}")
-        qp.setPen(QtGui.QColor("#5a7891"))                    # range labels (inside the plot)
-        qp.drawText(L + 2, T + 10, f"${hi:,.0f}")
-        qp.drawText(L + 2, B - 4, f"${lo:,.0f}")
+        qp.drawText(int(min(xof(len(s) - 1) - 52, w - 64)), int(yof(s[-1][1])) - 6, _usd(s[-1][1]))
+        qp.setPen(QtGui.QColor("#5a7891"))                    # ACTUAL 24 h high/low at their own y (lo/hi padding is only the axis)
+        vmax, vmin = max(vals), min(vals)
+        qp.drawText(L + 2, max(T + 10, int(yof(vmax)) - 4), _usd(vmax))
+        qp.drawText(L + 2, min(B - 4, int(yof(vmin)) + 10), _usd(vmin))
         qp.end()
 
 
@@ -3685,6 +3795,10 @@ class GeoMapTab(QtWidgets.QWidget):
             if now.get("e144") is not None:
                 line += f" · economical {now['e144']}"
             line += f" · {d.get('samples')} samples"
+            if now.get("t"):
+                age = time.time() - now["t"]
+                line += f" · sampled {fmt_secs(age)} ago"
+                if age > 900: line = "STALE " + line
         self.node_overlay.set_data({"fees": line})
     def _on_bci(self, bci, stale):
         self._bci = bci or {}
@@ -3704,13 +3818,15 @@ class GeoMapTab(QtWidgets.QWidget):
         bci = self._bci or {}
         if bci:
             vp = bci.get("verificationprogress") or 0.0
-            state = (" (FULL NODE)" if vp >= 0.9999 else
-                     " (IBD)" if bci.get("initialblockdownload") else "")
+            state = (" (IBD)" if bci.get("initialblockdownload") else
+                     " (FULL NODE)" if vp >= 0.9999 else "")
             agent = ((self._ni or {}).get("subversion") or "").replace("/", "")
-            d["node"] = (f"height {bci.get('blocks', 0):,} · sync {min(100.0, vp * 100):.2f}%{state}"
+            _pct = min(Decimal(100), Decimal(str(vp)) * 100)
+            _sync = f"{_pct}%" if DISPLAY["mode"] == "scientific" else f"{_pct:.2f}%"
+            d["node"] = (f"height {bci.get('blocks', 0):,} · sync {_sync}{state}"
                          + (f" · {agent}" if agent else ""))
             if bci.get("time"):
-                d["blocks"] = (f"tip {bci.get('blocks', 0):,} · age {human_dt(time.time() - bci['time'])}"
+                d["blocks"] = (f"tip {bci.get('blocks', 0):,} · age {fmt_secs(time.time() - bci['time'])}"
                                + (f" · headers {bci.get('headers', 0):,}" if bci.get("headers") else ""))
         peers = self._peers or []
         if peers or self._ni:
@@ -3733,8 +3849,10 @@ class GeoMapTab(QtWidgets.QWidget):
                                for p in peers if p.get("addrlocal"))
                 myip = seen.most_common(1)[0][0] if seen else None
                 approx = " (approx)" if myip else ""
-            d["net"] = (f"{n} peers ({out} out · {inn} in) · live ▼ {NetworkMapTab._rate_s(tin)}"
-                        f" ▲ {NetworkMapTab._rate_s(tout)}" + (f" · via {myip}{approx}" if myip else ""))
+            rate_txt = (f"live ▼ {fmt_rate(tin)} ▲ {fmt_rate(tout)}" if self._rates
+                        else "live ▼ — ▲ — (first sample)")
+            d["net"] = (f"{n} peers ({out} out · {inn} in) · {rate_txt}"
+                        + (f" · via {myip}{approx}" if myip else ""))
         self.node_overlay.set_data(d)
         self._place_overlays()
     def _price_tick(self):
@@ -3910,10 +4028,12 @@ class GeoMapTab(QtWidgets.QWidget):
         now = time.time()
         n = mp.get("size")
         if n is None: return
-        line = f"mempool {n:,} tx · {mp.get('bytes', 0) / 1e6:.1f} vMB"
+        vb = int(mp.get("bytes", 0))
+        line = f"mempool {n:,} tx · " + (f"{sci_int(vb, 4)} vB" if DISPLAY["mode"] == "scientific"
+                                         else f"{vb / 1e6:,.2f} MvB")
         if self._mp_prev and now > self._mp_prev[1]:
             dn = n - self._mp_prev[0]
-            line += f" · Δ {dn:+,} in {human_dt(now - self._mp_prev[1])}"
+            line += f" · Δ {dn:+,} in {fmt_secs(now - self._mp_prev[1])}"
         self._mp_prev = (n, now)
         self._mp_line = line
         self._fill_tx_feed()
@@ -4176,8 +4296,12 @@ class GeoMapTab(QtWidgets.QWidget):
             _pop = f", pop {_ce[5]:,}" if len(_ce) > 5 and _ce[5] else ""
             _city = f"{g['city']} (GeoIP)" if g.get("city") else f"near {_ce[0]} (~{_ce[4]:.0f} km{_pop})"
             _accs = f"±{acc:,} km ({self._acc_tier(acc)})" if acc else "accuracy unknown"
-            _ping = f"{p.get('pingtime', 0) * 1000:.0f} ms" if p.get("pingtime") else "ping ?"
-            _up = human_dt(time.time() - p["conntime"]) if p.get("conntime") else "?"
+            if p.get("pingtime"):
+                _pt = Decimal(str(p["pingtime"])) * 1000
+                _ping = f"{_pt:.3f} ms" if DISPLAY["mode"] == "scientific" else f"{_pt:.0f} ms"
+            else:
+                _ping = "ping ?"
+            _up = fmt_secs(time.time() - p["conntime"]) if p.get("conntime") else "?"
             # 🏆 marks — Net Map knowledge on THIS display: ★ promoted ring + fastest medal
             _addr = p.get("addr")
             _fav = self.marks_chk.isChecked() and (_addr in self._favs or p.get("addnode"))
@@ -4189,7 +4313,7 @@ class GeoMapTab(QtWidgets.QWidget):
             if _medal:
                 _mt = self.scene.addSimpleText(_medal); _mt.setPos(x - r - 16, y - 8)
             d.setToolTip(f"{p.get('addr')}  ·  {flag(g['iso'])} {g['country']}  ·  {_city}  ·  {_accs}  ·  "
-                         f"AS{an.get('asn','?')} {an.get('org','')}  ·  {(traf/1048576):.1f} MiB  ·  "
+                         f"AS{an.get('asn','?')} {an.get('org','')}  ·  {fmt_bytes(traf)}  ·  "
                          f"{_ping}  ·  up {_up}  ·  {'in' if inbound else 'out'}{_dnsnote}")
             # globe payload: position/size/colour + accuracy + LIVE flow fractions + link
             # quality + the political-mode label + the FULL hover card (ip · location ·
@@ -4200,17 +4324,17 @@ class GeoMapTab(QtWidgets.QWidget):
                            "q": link_quality(p),
                            "label": ((p.get("addr") or "")[:28],
                                      f"{g.get('city') or _ce[0]}, {g['country']} · {_ping}"),
-                           "rate_s": (f"▼ {NetworkMapTab._rate_s(_ri)} ▲ {NetworkMapTab._rate_s(_ro)}"
+                           "rate_s": (f"▼ {fmt_rate(_ri)} ▲ {fmt_rate(_ro)}"
                                       if (_ri >= 256 or _ro >= 256) else ""),
                            "fav": bool(_fav), "medal": _medal,
                            "tip": (f"{('★ ' if _fav else '')}{_medal}{p.get('addr')}\n"
                                    f"{flag(g['iso'])} {g['country']} · {g.get('city') or _ce[0]}  ·  {_accs}\n"
                                    f"AS{an.get('asn','?')} {an.get('org','')}"
                                    + (f" · {(p.get('subver') or '').strip('/')}" if p.get("subver") else "") + "\n"
-                                   f"speed: {_ping} · live ▼ {NetworkMapTab._rate_s(_ri)} ▲ {NetworkMapTab._rate_s(_ro)}\n"
+                                   f"speed: {_ping} · live ▼ {fmt_rate(_ri)} ▲ {fmt_rate(_ro)}\n"
                                    + (f"🏆 fastest #{_fr[0] + 1} · score {_fr[2]}"
                                       + (f" · measured {_fr[1]:.0f} ms" if _fr[1] is not None else "") + "\n" if _fr else "")
-                                   + f"{(traf/1048576):.1f} MiB total · up {_up} · "
+                                   + f"{fmt_bytes(traf)} total · up {_up} · "
                                    f"{'inbound' if inbound else 'outbound'}{_dnsnote.strip()}")})
             if self.cities_chk.isChecked() and _ce:
                 _citymarks[(_ce[0], _ce[1])] = _ce
@@ -4232,7 +4356,7 @@ class GeoMapTab(QtWidgets.QWidget):
                 bt = self.scene.addSimpleText("✖")
                 bt.setBrush(QtGui.QColor("#f85149")); bt.setPos(bx - 4, by - 7)
                 bt.setToolTip(f"🚫 banned {_bip} · {flag(gb['iso'])} {gb['country']} · until "
-                              + datetime.fromtimestamp(_until, timezone.utc).strftime("%m-%d %H:%M"))
+                              + self._tzfmt(_until, "%m-%d %H:%M") + f" {self.tz_box.currentText()}")
         if unlocated:
             uy = self.H - 16
             _ndns = sum(1 for p in unlocated if not is_ip_literal((p.get("addr") or "").rsplit(":", 1)[0].strip("[]")))
@@ -4244,7 +4368,7 @@ class GeoMapTab(QtWidgets.QWidget):
                 d = self.scene.addEllipse(ux, uy, 8, 8, QtGui.QPen(QtGui.QColor("#5a6b7b"), 1),
                                           QtGui.QBrush(QtGui.QColor("#22303c")))
                 d.setToolTip(f"{p.get('addr')} · no geolocation (Tor/I2P/unmapped) · "
-                             f"{((p.get('bytessent',0)+p.get('bytesrecv',0))/1048576):.1f} MiB · "
+                             f"{fmt_bytes(p.get('bytessent', 0) + p.get('bytesrecv', 0))} · "
                              f"{'in' if p.get('inbound') else 'out'}")
                 ux += 14
             if len(unlocated) > 12:
@@ -4293,8 +4417,8 @@ class GeoMapTab(QtWidgets.QWidget):
             _unl = len(unlocated)
             _kn = len(self._net or [])
             self.info.setText(
-                (f"Network {_kn:,} known nodes (addrman @ {net_when}"
-                 + (f" · globe draws {min(700, _kn)}" if _kn > 700 else "") + ") · " if self._net else "") +
+                (f"Network {_kn:,} located of ≤5,000 sampled addrman entries (getnodeaddresses; onion/i2p/unmapped excluded) @ {net_when}"
+                 + (f" · globe draws {min(700, _kn)}" if _kn > 700 else "") + " · " if self._net else "") +
                 f"connected: {located} located" + (f" + {_unl} no-geo (tor/unmapped)" if _unl else "") +
                 f" of {len(self._peers)} · {len(cc)} countries{_amed} · orange dots = data IN · green = data OUT · "
                 "arcs inferred · geo approximate (EPSG:4326)" + ("" if HAVE_GEOIP else "  (GeoIP DB missing)"))
@@ -4314,7 +4438,7 @@ class GeoMapTab(QtWidgets.QWidget):
         if _ups:
             u = [sum(1 for v in _ups if lo <= v < hi) for lo, hi in ((0, 3600), (3600, 86400), (86400, 1e12))]
             upt = (f"     by uptime: <1h {u[0]} · 1–24h {u[1]} · >24h {u[2]}"
-                   f" · median {human_dt(_ups[len(_ups) // 2])}")
+                   f" · median {fmt_secs(_ups[len(_ups) // 2])}")
         self.legend.setText(f"peers by country (located only): {top_c or '—'}"
                             + (f"     top ASNs: {top_a}" if top_a else "") + spd + upt)
         # feed the spinning globe (same data, projected onto the sphere) — and every watcher
@@ -4328,6 +4452,40 @@ class GeoMapTab(QtWidgets.QWidget):
         self._place_overlays()
         super().resizeEvent(e)
 
+
+# ── DISPLAY FORMAT — one switch for every number the shell shows (toolbar ⇅, banner ⇅/🌡, Overview,
+# ICE netkeep, Net Log). "actual": human units, binary bytes labelled honestly (KiB/MiB/GiB), one
+# decimal where the sensor has it. "scientific": the exact integer the kernel/RPC gave, grouped,
+# with an ≈ e-notation companion (sci_int), SI rates in B/s and bit/s, seconds as integers.
+DISPLAY = {"mode": "human"}            # 'human' | 'scientific' — persisted in QSettings display/fmt
+def fmt_bytes(n):
+    if n is None: return "—"
+    n = int(n)
+    if DISPLAY["mode"] == "scientific": return f"{sci_int(n, 4)} B"
+    for unit, div in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if n >= div: return f"{n / div:.2f} {unit}"
+    return f"{n} B"
+def fmt_rate(bps):
+    """bytes per second → '12.5 KiB/s' or the exact integer 'n B/s' (scientific)."""
+    if bps is None: return "—"
+    bps = int(bps)
+    if DISPLAY["mode"] == "scientific": return f"{bps:,} B/s"
+    for unit, div in (("MiB/s", 1 << 20), ("KiB/s", 1 << 10)):
+        if bps >= div: return f"{bps / div:.1f} {unit}"
+    return f"{bps} B/s"
+def fmt_bits(mbps):
+    """PHY/link rate in Mbit/s → '78.0 Mbit/s' or exact 'n bit/s (≈e)' (scientific)."""
+    if mbps is None: return "—"
+    if DISPLAY["mode"] == "scientific": return f"{sci_int(int(round(mbps * 1e6)), 4)} bit/s"
+    return f"{mbps:.1f} Mbit/s"
+def fmt_secs(sec):
+    if sec is None: return "—"
+    return f"{int(sec):,} s" if DISPLAY["mode"] == "scientific" else human_dt(sec)
+def fmt_temp(t):
+    """°C from a float (millidegree-resolution sensor) — 1 dp actual, 3 dp scientific; ints stay ints."""
+    if t is None: return "—"
+    if DISPLAY["mode"] == "scientific": return f"{float(t):.3f} °C"
+    return f"{t:.1f}°C" if isinstance(t, float) else f"{t}°C"
 
 def human_dt(s):
     s = max(0, int(s))
@@ -4888,7 +5046,8 @@ class OracleTab(QtWidgets.QWidget):
         if len(ivs) >= 3:
             mu = sum(ivs) / len(ivs)
             sd = (sum((x - mu) ** 2 for x in ivs) / len(ivs)) ** 0.5
-            hist = f"   history({len(ivs)} blk): μ {mu:.2f} min · σ {sd:.2f}"
+            hist = (f"   history({len(ivs)} blk): μ {dec18(sum(ivs), len(ivs), 'min')} · σ {sd:.3f} min"
+                    if DISPLAY["mode"] == "scientific" else f"   history({len(ivs)} blk): μ {mu:.2f} min · σ {sd:.2f} min")
         if spread <= 1:
             self.xcheck.setText(f"anti-clockblock ✓ {len(src)} sources agree @ {heights[-1]:,}   [{parts}]{hist}")
             self.xcheck.setStyleSheet("color:#16C784;font-family:'DejaVu Sans Mono',monospace;font-size:10px;border:0")
@@ -4903,7 +5062,7 @@ class OracleTab(QtWidgets.QWidget):
         series = []
         for i in range(1, len(srt)):
             dt = (srt[i]["time"] - srt[i - 1]["time"]) / 60.0             # interval, minutes
-            if dt >= 0: series.append(min(dt, 120))
+            if dt >= 0: series.append(dt)                                 # raw — the painter clips visually
         self.mesh.set_series(series)
         # accordion history — add any new blocks (ascending → insert at top so newest is on top)
         tmap = {b["height"]: b["time"] for b in srt}
@@ -4912,7 +5071,8 @@ class OracleTab(QtWidgets.QWidget):
             hgt = b["height"]
             if hgt in self._hist_heights: continue
             self._hist_heights.add(hgt)
-            prev = tmap.get(hgt - 1); iv = f"{(b['time']-prev)/60.0:.1f} min" if prev else "—"
+            prev = tmap.get(hgt - 1)
+            iv = (fmt_secs(b["time"] - prev) if DISPLAY["mode"] == "scientific" else f"{(b['time']-prev)/60.0:.1f} min") if prev else "—"
             when = datetime.fromtimestamp(b["time"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             title = f"#{hgt:,}   ·   {when} UTC   ·   Δ {iv}   ·   {b.get('nTx','?')} txs"
             row = Collapsible(title, on_expand=lambda lay, lbl, H=hgt: self._block_detail(H, lay, lbl))
@@ -4942,19 +5102,21 @@ class OracleTab(QtWidgets.QWidget):
             line = f"[{ts}] ⬢ #{h:,}"
         else:
             line = f"[{ts}] ⬢ {tag}#{h:,}  ·  {b.get('nTx','?')} txs"
-            if iv is not None: line += f"  ·  Δ {iv:.1f} min"
+            if iv is not None:
+                line += "  ·  Δ " + (dec18(b["time"] - prevtime, 60, "min") if DISPLAY["mode"] == "scientific" else f"{iv:.1f} min")
         if lvl in ("Verbose", "Scientific"):
             hsh = b.get("hash", "")
             btime = datetime.fromtimestamp(b["time"], timezone.utc).strftime("%H:%M:%S") if b.get("time") else "—"
             line += f"  ·  mined {btime}Z"
             if hsh: line += f"  ·  {hsh[:20]}…"
             if lvl == "Scientific" and iv and b.get("nTx"):
-                line += f"  ·  {dec18(b['nTx'], iv * 60)} tx/s"    # derived: exact Decimal, 18 dp
+                line += f"  ·  {dec18(b['nTx'], b['time'] - prevtime)} tx/s"    # derived: exact Decimal, 18 dp (integer seconds)
         self.mlog.appendPlainText(line)
         if lvl == "Scientific" and not seeded:                    # pull economics (fees/feerate) async
             spawn_fn(lambda H=h: self._blockstats(H), lambda st, H=h: self._log_sci(H, st))
         rec = {"ts": datetime.now(timezone.utc).isoformat(), "height": h, "time": b.get("time"),
                "nTx": b.get("nTx"), "interval_min": round(iv, 3) if iv is not None else None,
+               "interval_s": (b["time"] - prevtime) if prevtime else None,     # exact integer seconds
                "hash": b.get("hash"), "source": "seed" if seeded else "auto", "level": lvl}
         self._measurements.append(rec)
         try:
@@ -4966,9 +5128,9 @@ class OracleTab(QtWidgets.QWidget):
         vb = st.get("total_weight"); sz = st.get("total_size")
         parts = [f"    ↳ #{height:,} science:"]
         if fee is not None: parts.append(f"fees {btc18(fee)}₿")   # exact int-sat → 18 dp (was float .4f)
-        if med is not None: parts.append(f"feerate {mn}/{med}/{mx} s/vB")
-        if sz is not None: parts.append(f"size {sz/1000:.0f} kB")
-        if vb is not None: parts.append(f"weight {vb/1000:.0f} kWU")
+        if med is not None: parts.append(f"feerate {mn}/{med}/{mx} sat/vB")
+        if sz is not None: parts.append(f"size {sz:,} B")
+        if vb is not None: parts.append(f"weight {vb:,} WU")
         self.mlog.appendPlainText("  ".join(parts))
     def _verb_changed(self, lvl):
         # make the control visibly do something immediately: annotate + re-log the latest block at the new level
@@ -5063,12 +5225,14 @@ class OracleTab(QtWidgets.QWidget):
         if not hd: lay.addWidget(QtWidgets.QLabel("header unavailable (RPC busy)")); return
         box, f = cardgrid(["version", "bits", "difficulty", "nonce", "merkle root", "chainwork", "header nTx"])
         f["version"].setText(hex(hd.get("version", 0))); f["bits"].setText(str(hd.get("bits", "—")))
-        f["difficulty"].setText(f"{hd.get('difficulty',0):.3e}"); f["nonce"].setText(str(hd.get("nonce", "—")))
+        dif = hd.get("difficulty")
+        f["difficulty"].setText("—" if dif is None else
+                                (f"{Decimal(str(dif)):f}  (≈{dif:.3e})" if DISPLAY["mode"] == "scientific" else f"{dif:.3e}"))
+        f["nonce"].setText(str(hd.get("nonce", "—")))
         f["merkle root"].setText((hd.get("merkleroot", "") or "")[:20] + "…")
         # chainwork = exact cumulative expected hashes (integer), not just a hex string slice
         cw = chainwork_int(hd.get("chainwork", ""))
-        f["chainwork"].setText(f"{Decimal(cw):.6e} hashes (exact: …{(hd.get('chainwork','') or '').lstrip('0')[-12:]})"
-                               if cw else (hd.get("chainwork", "") or "—").lstrip("0")[:16] + "…")
+        f["chainwork"].setText(f"{sci_int(cw, 6)} hashes" if cw else "—")
         f["header nTx"].setText(f"{hd.get('nTx','—')}")
         lay.addWidget(QtWidgets.QLabel("block header (scientific) →")); lay.addWidget(box)
     def _export(self, fmt):
@@ -5096,51 +5260,57 @@ class OracleTab(QtWidgets.QWidget):
         except Exception as e:
             self.mlog.appendPlainText(f"— export failed: {e}")
     def _fill_sync(self, st):
-        if st.get("logTime"): self._blk_logtime = _parse_iso(st["logTime"])
+        if st.get("logTime"):
+            self._blk_logtime = _parse_iso(st["logTime"])
+            self.f["time since last block"].setToolTip("since the node logged UpdateTip in debug.log (receipt time), not the header time")
         bd = st.get("blockDate")
         if bd: self.f["tip block date"].setText(bd.replace("T", " ").replace("Z", " UTC"))
         self._clock()
     def _fill(self, o):
         self._lastupd = _now()
         mn = lambda s: dec18(s, 60, "min") if s else "—"   # exact Decimal minutes, 18 dp
-        self.f["chain height"].setText(f"{o.get('height', 0):,}")
+        hgt = o.get("height")
+        self.f["chain height"].setText(f"{hgt:,}" if hgt is not None else "—")
         a = o.get("avgBlockTimeAllTime")
         self.f["avg block time — all-time (from genesis)"].setText(mn(a))
         self.f["avg block time — recent (~2016 blk)"].setText(mn(o.get("avgBlockTimeWindow")))
         self.f["protocol target"].setText(mn(o.get("targetBlockTime")))
         self.f["basis used"].setText(mn(o.get("basisSeconds")))
         rp = o.get("recommendedPollMs")
-        self.f["recommended poll"].setText(f"{rp/1000:.0f}s" if rp else "—")
+        self.f["recommended poll"].setText((f"{int(rp):,} ms" if DISPLAY["mode"] == "scientific" else f"{rp/1000:g} s") if rp else "—")
         g = o.get("genesisTime")
         self.f["genesis"].setText(datetime.fromtimestamp(g, timezone.utc).strftime("%Y-%m-%d") if g else "—")
         # the mesh graphic keeps a compact headline (it's a display, not the measurement);
         # the exact 18-dp figure lives in the cards above
-        self.mesh.set_headline(f"{a/60:.3f} min" if a else "—", "average block time · all-time, from genesis")
+        from decimal import ROUND_DOWN
+        head = f"{(Decimal(str(a)) / 60).quantize(Decimal('0.001'), rounding=ROUND_DOWN)} min" if a else "—"
+        self.mesh.set_headline(head, "average block time · all-time, from genesis")
         self._clock()
-    @staticmethod
-    def _fmt_bytes(n, per_s=False):
-        if n is None: return "—"
-        u = "B";
-        for unit in ("B", "KB", "MB", "GB", "TB"):
-            if n < 1024 or unit == "TB": u = unit; break
-            n /= 1024.0
-        return f"{n:.1f} {u}{'/s' if per_s else ''}"
     def _fill_net(self, d):
         if not d or not d.get("ok"):
             return
         ap, mp, pk = d.get("avgPingMs"), d.get("minPingMs"), d.get("peers")
+        _ms = lambda v: "—" if v is None else (f"{v:.3f} ms" if DISPLAY["mode"] == "scientific" else f"{v:.1f} ms")
         self.f["avg peer ping"].setText(
-            f"{ap:.0f} ms   (min {mp:.0f} ms · {pk} peers)" if ap is not None else f"— ({pk or 0} peers)")
+            f"{_ms(ap)}   (min {_ms(mp)} · {pk or 0} peers)" if ap is not None else f"— ({pk or 0} peers)")
         ri, ro = d.get("rateIn"), d.get("rateOut")
         self.f["network ↓ / ↑ rate"].setText(
-            f"↓ {self._fmt_bytes(ri, True)}   ·   ↑ {self._fmt_bytes(ro, True)}" if ri is not None else "measuring…")
+            f"↓ {fmt_rate(ri)}   ·   ↑ {fmt_rate(ro)}" if ri is not None else "measuring…")
         self.f["network total ↓ / ↑"].setText(
-            f"↓ {self._fmt_bytes(d.get('totalRecv'))}   ·   ↑ {self._fmt_bytes(d.get('totalSent'))}")
+            f"↓ {fmt_bytes(d.get('totalRecv'))}   ·   ↑ {fmt_bytes(d.get('totalSent'))}")
     def _clock(self):
         if not self.isVisible(): return
         now = _now()
-        if self._blk_logtime: self.f["time since last block"].setText(human_dt(now - self._blk_logtime))
-        if self._lastupd: self.f["time since last update"].setText(human_dt(now - self._lastupd) + " ago")
+        if self._blk_logtime: self.f["time since last block"].setText(fmt_secs(now - self._blk_logtime))
+        if self._lastupd: self.f["time since last update"].setText(fmt_secs(now - self._lastupd) + " ago")
+
+
+class _NumItem(QtWidgets.QTableWidgetItem):
+    """Table cell whose text is a formatted number — sorts by the exact value stored in UserRole+1."""
+    def __lt__(self, other):
+        a, b = self.data(QtCore.Qt.UserRole + 1), other.data(QtCore.Qt.UserRole + 1)
+        if a is None or b is None: return super().__lt__(other)
+        return a < b
 
 
 class NetworkTab(QtWidgets.QWidget):
@@ -5191,7 +5361,7 @@ class NetworkTab(QtWidgets.QWidget):
         self.btcinfo = QtWidgets.QLabel("₿ network:  measuring…")
         self.btcinfo.setStyleSheet("color:#00BFFF;font-family:monospace;font-size:11px")
         self.btcinfo.setToolTip("Self-sourced from OUR node only. 'nodes in our addrman' = every address this node\n"
-                                "has heard of (the reachable network is a subset — ~24k nodes as of mid-2026).")
+                                "has heard of (the reachable network is a smaller subset — this count is every address ever gossiped to us).")
         self.btcinfo.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         v.addWidget(self.btcinfo)
         self._btc = {}; self._census_ts = 0.0; self._lastgrow = 0.0
@@ -5200,7 +5370,7 @@ class NetworkTab(QtWidgets.QWidget):
         self.local_lbl = QtWidgets.QLabel("our node: —")
         self.local_lbl.setStyleSheet("color:#00BFFF;font-family:monospace;font-weight:600"); v.addWidget(self.local_lbl)
         self.t = QtWidgets.QTableWidget(); self.t.setColumnCount(6)
-        self.t.setHorizontalHeaderLabels(["addr", "subver", "dir", "ping(ms)", "↓ KB/s", "height"])
+        self.t.setHorizontalHeaderLabels(["addr", "subver", "dir", "ping(ms)", "↓ avg rate", "height"])
         hh = self.t.horizontalHeader(); hh.setSectionResizeMode(QtWidgets.QHeaderView.Interactive); hh.setStretchLastSection(True)
         hh.setSectionsMovable(True); hh.setMinimumSectionSize(46); self.t.verticalHeader().setVisible(False)
         # Default widths tuned to content (addr widest) — drag any divider left/right to adjust; the
@@ -5211,7 +5381,8 @@ class NetworkTab(QtWidgets.QWidget):
         self.t.setSortingEnabled(True); self.t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.t.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)              # right-click → Promote / ₿oot
         self.t.customContextMenuRequested.connect(self._peer_menu)
-        self.t.setToolTip("Right-click a peer for actions: ★ Promote (favourite) · ⏏ ₿oot (disconnect)")
+        self._t_tip = "Right-click a peer for actions: ★ Promote (favourite) · ⏏ ₿oot (disconnect)"
+        self.t.setToolTip(self._t_tip)
         v.addWidget(self.t, 1)
         # Connection ACTIVITY — log-based (works even when getpeerinfo is RPC-choked): attempts,
         # successes, failures, drops, inbound, + the node's local network addresses.
@@ -5246,7 +5417,8 @@ class NetworkTab(QtWidgets.QWidget):
         self._btc.update(d or {}); self._render_btc()
     def _btcstats(self, m, stale):
         m = m or {}
-        self._btc.update(difficulty=m.get("difficulty"), hashps=m.get("networkhashps"), blocks=m.get("blocks"))
+        self._btc.update(difficulty=m.get("difficulty"), hashps=m.get("networkhashps"), blocks=m.get("blocks"),
+                         stale=stale)
         self._render_btc()
     def _render_btc(self):
         b = self._btc; parts = []
@@ -5256,10 +5428,15 @@ class NetworkTab(QtWidgets.QWidget):
         if b.get("difficulty"):
             era = (b.get("blocks") or 0) // 210000
             left = (era + 1) * 210000 - (b.get("blocks") or 0)
-            parts += [f"difficulty {b['difficulty']/1e12:.1f}T", f"~{(b.get('hashps') or 0)/1e18:.0f} EH/s",
-                      f"subsidy {50/2**era:g} ₿TC",
-                      f"halving in {left:,} blk (~{left*10/60/24/365.25:.1f} yr)"]
-        if parts: self.btcinfo.setText("₿ network:  " + "   ·   ".join(parts))
+            sci = DISPLAY["mode"] == "scientific"
+            h = b.get("hashps") or 0
+            sub_sats = 5_000_000_000 >> era                      # exact integer satoshis, never a float
+            yr = dec18(left * 600, 31557600, "yr") if sci else f"~{left * 600 / 31557600:.1f} yr"
+            parts += [f"difficulty {Decimal(str(b['difficulty'])):.6e}" if sci else f"difficulty {b['difficulty']/1e12:.1f}T",
+                      f"{Decimal(str(h)):.6e} H/s" if sci else f"~{h/1e18:.1f} EH/s",
+                      f"subsidy {btc18(sub_sats) if sci else format(Decimal(sub_sats).scaleb(-8), '.8f')} ₿TC",
+                      f"halving in {left:,} blk ({yr})"]
+        if parts: self.btcinfo.setText("₿ network:  " + "   ·   ".join(parts) + ("   (cached)" if b.get("stale") else ""))
     # ---- peer-target tiers + growth ----
     def _set_target(self):
         n = int(self.tgt.value())
@@ -5318,7 +5495,7 @@ class NetworkTab(QtWidgets.QWidget):
         d = d or {}; ev = d.get("events", []); ty = d.get("tally", {}); local = d.get("local", [])
         live = d.get("livePeers")
         s = ((f"● {live} live now · " if live is not None else "") +
-             f"log window (events) — ✓ {ty.get('connected',0)} connects · ✗ {ty.get('failed',0)} failed · "
+             f"live peers + log window — ✓ {ty.get('connected',0)} connects · ✗ {ty.get('failed',0)} failed · "
              f"⟲ {ty.get('disconnect',0)} dropped · ⇣ {ty.get('inbound',0)} inbound")
         if local: s += "   ·   local: " + ", ".join(local[:3])
         self.actsum.setText(s)
@@ -5352,10 +5529,14 @@ class NetworkTab(QtWidgets.QWidget):
                 n = len(peers); inb = sum(1 for p in peers if p.get("inbound"))
                 self._render_conns(n, n - inb, inb, stale)
         rows = peer_rows(peers)
+        self.t.setToolTip(self._t_tip + ("\n(cached getpeerinfo snapshot — ↓ avg rate is bytesrecv over the "
+                                         "snapshot's connected time, not current)" if stale else ""))
         self.t.setSortingEnabled(False); self.t.setRowCount(len(rows))
         for r, (rw, p) in enumerate(zip(rows, peers)):
             for c, val in enumerate(rw):
-                it = QtWidgets.QTableWidgetItem(str(val))
+                it = _NumItem(str(val)) if c in (3, 4) else QtWidgets.QTableWidgetItem(str(val))
+                if c == 3: it.setData(QtCore.Qt.UserRole + 1, float(p.get("pingtime") or 0.0))   # numeric sort
+                if c == 4: it.setData(QtCore.Qt.UserRole + 1, float(p.get("bytesrecv") or 0))
                 it.setData(QtCore.Qt.UserRole, p.get("addr"))            # row → addr (survives sorting)
                 if p.get("addnode"): it.setForeground(QtGui.QColor("#FFD37A"))   # ★ favourite rows gold
                 self.t.setItem(r, c, it)
@@ -5469,7 +5650,7 @@ class ControlTab(QtWidgets.QWidget):
         # -- pruned node: an OPTIONAL runtime (off is a valid state) · bankon-nodes.sh · :8342 --
         pr = QtWidgets.QHBoxLayout()
         _pl = QtWidgets.QLabel("pruned WaaS node (optional runtime):")
-        _pl.setToolTip("A second, lean node for WaaS work — full validation, prune=2048 (2 GB), no txindex.\n"
+        _pl.setToolTip("A second, lean node for WaaS work — full validation, prune=2048 (2 GiB), no txindex.\n"
                        "Settings (env, read by bankon-nodes.sh): BANKON_PRUNED_DATADIR · "
                        "BANKON_PRUNED_DBCACHE (300 MiB default) · RPC :8342 / P2P :8334.\n"
                        "Off is normal — the archival node serves everything; start it only when wanted.")
@@ -5493,9 +5674,10 @@ class ControlTab(QtWidgets.QWidget):
         mfr = QtWidgets.QLabel("🩸 monit0r — memory-leak watch: sampling…")
         mfr.setStyleSheet("color:#8aa0b4;font-family:monospace;font-size:11px")
         mfr.setWordWrap(True); mfr.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        mfr.setToolTip("RSS of every ₿ANKON process sampled every 30 s (/proc, no dependencies).\n"
+        mfr.setToolTip("RSS of every ₿ANKON process — Console log, 1 sample/min (24/7); falls back to\n"
+                       "in-process 30 s samples (/proc, no dependencies) when the Console is down.\n"
                        "Verdict compares the window's first third to its last: steady growth\n"
-                       "→ 'growing ⚠' → 'LEAK-SUSPECT'. Needs ~5 min of samples before it judges.")
+                       "→ 'growing ⚠' → 'LEAK-SUSPECT'. Needs 10 samples (~10 min from the Console) before it judges.")
         self.monitor_lbl = mfr
         v.addWidget(mfr)
         self._mon_hist = {}                     # name -> deque[(monotonic_s, rss_mb)]
@@ -5563,7 +5745,8 @@ class ControlTab(QtWidgets.QWidget):
             optional_off = (port == 8342 and not up)
             cells = [f"{name}  :{port}",
                      "● UP" if up else ("○ optional (off)" if optional_off else "○ DOWN"),
-                     f"{ms:.1f} ms" if up else "—"]
+                     ("—" if not up else
+                      f"{int(round(ms * 1000)):,} µs" if DISPLAY["mode"] == "scientific" else f"{ms:.1f} ms")]
             for c, val in enumerate(cells):
                 it = QtWidgets.QTableWidgetItem(val)
                 if c == 1:
@@ -5632,16 +5815,24 @@ class ControlTab(QtWidgets.QWidget):
             p = procs.get(k) or {}
             if p.get("now") is None:
                 lines.append(f"{NAME[k]:<10} — not running"); continue
+            now_txt = self._rss_txt(p["now"], p.get("nowKiB"))   # Console pre-rounds to 0.1 MiB unless it sends nowKiB
             if p.get("verdict") == "learning":
-                lines.append(f"{NAME[k]:<10} {p['now']:8.1f} MB · learning ({p.get('n', 0)}/10 samples)")
+                lines.append(f"{NAME[k]:<10} {now_txt} · learning ({p.get('n', 0)}/10 samples)")
                 continue
-            lines.append(f"{NAME[k]:<10} {p['now']:8.1f} MB · Δ{p['deltaMB']:+7.1f} MB "
-                         f"({p['growPct']:+5.1f}%) · {p['slopeMBh']:+6.1f} MB/h · {MARK.get(p['verdict'], p['verdict'])}")
-        self.monitor_lbl.setText(f"🩸 monit0r — memory-leak watch (RSS · 1 min samples · "
+            lines.append(f"{NAME[k]:<10} {now_txt} · Δ{p['deltaMB']:+7.1f} MiB "
+                         f"({p['growPct']:+5.1f}%) · {p['slopeMBh']:+6.1f} MiB/h · {MARK.get(p['verdict'], p['verdict'])}")
+        self.monitor_lbl.setText(f"🩸 monit0r — memory-leak watch (RSS · {d.get('sampleEveryMin', 1)} min samples · "
                                  f"{d.get('hours', 6)}h window · Console log, 24/7)\n" + "\n".join(lines))
         bad = bool(d.get("leakSuspects"))
         self.monitor_lbl.setStyleSheet("color:%s;font-family:monospace;font-size:11px"
                                        % ("#f85149" if bad else "#8aa0b4"))
+    @staticmethod
+    def _rss_txt(mib, kib=None):
+        """RSS cell. Source is /proc VmRSS in kB (=KiB), divided by 1024 → MiB. Scientific mode shows the
+        exact byte count when the KiB figure is recoverable (local sampler: MiB = kB/1024 exactly)."""
+        if DISPLAY["mode"] == "scientific" and kib is not None:
+            return fmt_bytes(int(kib) * 1024)
+        return f"{mib:8.1f} MiB"
     def _mon_render(self, rows):
         now = time.monotonic()
         lines = []
@@ -5650,8 +5841,9 @@ class ControlTab(QtWidgets.QWidget):
                 lines.append(f"{name:<10} — not running"); continue
             h = self._mon_hist.setdefault(name, deque(maxlen=240))   # 240 × 30 s = 2 h window
             h.append((now, mb))
+            now_txt = self._rss_txt(mb, round(mb * 1024))      # local path: mb is exact kB/1024
             if len(h) < 10:
-                lines.append(f"{name:<10} {mb:8.1f} MB · learning ({len(h)}/10 samples)")
+                lines.append(f"{name:<10} {now_txt} · learning ({len(h)}/10 samples)")
                 continue
             third = max(1, len(h) // 3)
             first = sum(v for _, v in list(h)[:third]) / third
@@ -5663,8 +5855,8 @@ class ControlTab(QtWidgets.QWidget):
             if slope > 30 and grown > 15: verdict = "LEAK-SUSPECT ✗"
             elif slope > 8: verdict = "growing ⚠"
             elif slope < -8: verdict = "shrinking ✓"
-            lines.append(f"{name:<10} {mb:8.1f} MB · Δ{last - first:+7.1f} MB "
-                         f"({grown:+5.1f}%) · {slope:+6.1f} MB/h · {verdict}")
+            lines.append(f"{name:<10} {now_txt} · Δ{last - first:+7.1f} MiB "
+                         f"({grown:+5.1f}%) · {slope:+6.1f} MiB/h · {verdict}")
         span = 0
         for h in self._mon_hist.values():
             if len(h) > 1: span = max(span, int((h[-1][0] - h[0][0]) / 60))
@@ -5734,7 +5926,7 @@ class ControlTab(QtWidgets.QWidget):
             if t >= 99:   col, sev = "#ff2b2b", "  ⚠ DANGEROUS"
             elif t >= 96: col, sev = "#FF5E3A", "  concern"
             elif t >= 85: col, sev = "#F7931A", "  HOT"
-            self.f["temperature"].setText(f"{t}°C{sev}")
+            self.f["temperature"].setText(f"{fmt_temp(t)}{sev}")
             self.f["temperature"].setStyleSheet(f"color:{col};font-weight:700")
         self.f["sensor"].setText(d.get("tempLabel") or "—")
         self.f["protection"].setText(("⏸ PAUSED — cooling (re-arms 3°C below threshold)" if paused
@@ -5742,14 +5934,20 @@ class ControlTab(QtWidgets.QWidget):
         self.f["protection"].setStyleSheet("color:%s;font-weight:700" % ("#F7931A" if paused else "#16C784"))
         if d.get("cpuPct") is not None: self.f["CPU"].setText(f"{d['cpuPct']}% of {d.get('cores','?')} cores")
         if d.get("load1")  is not None: self.f["load"].setText(str(d["load1"]))
-        if d.get("memUsedPct") is not None: self.f["memory"].setText(f"{d['memUsedPct']}% of {d.get('memTotalGB','?')} GB")
+        if d.get("memUsedPct") is not None:
+            mt, mf = d.get("memTotalBytes"), d.get("memFreeBytes")      # exact totals, if the Console emits them
+            if DISPLAY["mode"] == "scientific" and mt:
+                pct = pct18(mt - mf, mt) if mf is not None else f"{d['memUsedPct']}%"
+                self.f["memory"].setText(f"{pct} of {fmt_bytes(mt)}")
+            else:   # memTotalGB = totalmem()/2^30 → GiB
+                self.f["memory"].setText(f"{d['memUsedPct']}% of {d.get('memTotalGB','?')} GiB")
     def _fs(self, d):
         df = (d or {}).get("df") or {}
         if df:
-            used = df.get("used", 0) / 1073741824; size = df.get("size", 0) / 1073741824
             rw, rwcol = disk_runway(((d or {}).get("components") or {}).get("total"), df.get("avail"))
+            pct = pct18(df.get("used"), df.get("size")) if DISPLAY["mode"] == "scientific" else df.get("pcent", "?")
             self.f["datadir disk"].setText(
-                f"{used:,.0f} / {size:,.0f} GB ({df.get('pcent','?')}) on {df.get('source','?')}"
+                f"{fmt_bytes(df.get('used'))} / {fmt_bytes(df.get('size'))} ({pct}) on {df.get('source','?')}"
                 + (f"   ·   <span style='color:{rwcol};font-weight:700'>{rw}</span>" if rw else ""))
     # ---- admin: node ▶/■ (Console first, direct fallback — client stays admin if Console is down) ----
     def _start(self):
@@ -5817,12 +6015,14 @@ class NetLogTab(QtWidgets.QWidget):
     from the ₿ANKON ₿TC WaaS node (via /api/netactivity), parsed from debug.log so it
     works even during the IBD RPC choke. Rich detail per event: peer id, direction/role
     (outbound-full-relay / block-relay-only / manual / inbound / feeler), BIP324 transport
-    (v1 legacy / v2 encrypted), protocol version, the peer's tip height at connect, network
+    (v1 legacy / v2 encrypted), protocol version, the peer's height (log rows: tip height at
+    connect from `blocks=`; ⟲ live rows: synced_blocks NOW from getpeerinfo), network
     class (IPv4 / IPv6 / Tor / I2P / CJDNS), and the disconnect / failure reason."""
     KIND_COLOR = {"connected": "#16C784", "inbound": "#00BFFF", "disconnect": "#F7931A",
                   "failed": "#f85149", "feeler": "#9d7bd8", "local": "#8aa0b4", "info": "#6a7f92",
-                  "link": "#7fd3ff"}      # link = the HOST's own uplink (🧊 ICE netkeep), not a peer
-    COLS = ["time", "event", "peer", "role", "tr", "client", "peer height", "net", "address", "note"]
+                  "link": "#7fd3ff",      # link = the HOST's own uplink (🧊 ICE netkeep), not a peer
+                  "refused": "#ff7b72"}   # inbound dropped by Core: banned / discouraged / full (net.cpp)
+    COLS = ["time (UTC)", "event", "peer", "role", "tr", "client", "peer height", "net", "address", "note"]
     def __init__(self):
         super().__init__(); v = QtWidgets.QVBoxLayout(self)
         top = QtWidgets.QHBoxLayout()
@@ -5830,7 +6030,7 @@ class NetLogTab(QtWidgets.QWidget):
         self.info.setStyleSheet("color:#16C784;font-weight:600"); top.addWidget(self.info, 1)
         top.addWidget(QtWidgets.QLabel("show"))
         self.filter = QtWidgets.QComboBox()
-        self.filter.addItems(["all", "connected", "inbound", "disconnect", "failed", "feeler", "local", "link"])
+        self.filter.addItems(["all", "connected", "inbound", "refused", "disconnect", "failed", "feeler", "local", "link"])
         self.filter.setToolTip("Filter the table by event type")
         self.filter.currentTextChanged.connect(lambda _: self._render()); top.addWidget(self.filter)
         top.addWidget(QtWidgets.QLabel("fmt"))
@@ -5852,6 +6052,11 @@ class NetLogTab(QtWidgets.QWidget):
         v.addWidget(self.summary)
         self.t = QtWidgets.QTableWidget(); self.t.setColumnCount(len(self.COLS))
         self.t.setHorizontalHeaderLabels(self.COLS)
+        self.t.horizontalHeaderItem(0).setToolTip("UTC — Core debug.log stamps and the console's getpeerinfo "
+                                                  "conntime are UTC; host-uplink (link) rows are converted to UTC. "
+                                                  "Date is shown when the row is not from today.")
+        self.t.horizontalHeaderItem(6).setToolTip("log rows: height at connect (blocks=) · "
+                                                  "⟲ live rows: synced_blocks now (getpeerinfo)")
         self.t.verticalHeader().setVisible(False)
         self.t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.t.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
@@ -5878,7 +6083,14 @@ class NetLogTab(QtWidgets.QWidget):
         d = d or {}; self._latest = d
         added = 0
         link_src = getattr(self, "link_src", None)          # wired by Main → IceNetKeep.events
-        merged = list(d.get("events", [])) + (list(link_src()) if link_src else [])
+        def _utc(e):                                        # link rows are stamped LOCAL; table is UTC
+            t = str(e.get("time") or "")
+            try:
+                t2 = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.mktime(time.strptime(t, "%Y-%m-%d %H:%M:%S"))))
+                return dict(e, time=t2)
+            except (ValueError, OverflowError):
+                return e
+        merged = list(d.get("events", [])) + ([_utc(e) for e in link_src()] if link_src else [])
         for e in sorted(merged, key=lambda x: str(x.get("time") or "")):
             key = (e.get("time"), e.get("addr"), e.get("kind"), e.get("peer"))
             if key in self._seen:
@@ -5904,7 +6116,7 @@ class NetLogTab(QtWidgets.QWidget):
         rows = [e for e in self._events if want == "all" or e.get("kind") == want]
         self.t.setUpdatesEnabled(False)   # batch: one paint + one column measure per render
         self.t.setRowCount(len(rows))
-        DASH = "—"
+        DASH = "—"; today = time.strftime("%Y-%m-%d", time.gmtime())
         for r, e in enumerate(rows):
             k = e.get("kind", "info"); col = QtGui.QColor(self.KIND_COLOR.get(k, "#d6e3ef"))
             role = e.get("conntype", "") or ("→ dial" if k == "failed" else "")
@@ -5913,9 +6125,11 @@ class NetLogTab(QtWidgets.QWidget):
             # client column shows the peer's software (subver), e.g. Satoshi:31.0.0 — the useful,
             # varying version, not the near-constant protocol number
             client = e.get("subver", "")
-            cells = [str(e.get("time", "")).split(" ")[-1] if e.get("time") else DASH,
+            t = str(e.get("time") or "")
+            cells = [(t.split(" ")[-1] if t.startswith(today) else t) if t else DASH,
                      k, ("#" + e["peer"]) if e.get("peer") else DASH, role or DASH, tr or DASH,
-                     client or DASH, self._num(e.get("blocks")) if e.get("blocks") else DASH,
+                     client or DASH,
+                     (self._num(e.get("blocks")) + (" ⟲" if e.get("live") else "")) if e.get("blocks") else DASH,
                      e.get("net", "") or DASH,
                      addr or DASH, e.get("reason", "") or DASH]   # note: only the failure/disconnect cause
             for c, val in enumerate(cells):
@@ -5935,26 +6149,38 @@ class NetLogTab(QtWidgets.QWidget):
         self.t.resizeColumnsToContents()  # single measure per render (respects max section size)
         self.t.setUpdatesEnabled(True)
         self.t.scrollToBottom()
+        self._shown = len(rows)
         self._render_summary()
     def _render_summary(self):
-        d = self._latest; tally = d.get("tally", {}) or {}
+        d = self._latest
         tr = d.get("transports", {}) or {}; nets = d.get("nets", {}) or {}
         ct = d.get("conntypes", {}) or {}; local = d.get("local", []) or []
         N = self._num
         def seg(label, m):
-            parts = [f"{k} {v}" for k, v in sorted(m.items(), key=lambda x: -x[1]) if v]
+            parts = [f"{k} {N(v)}" for k, v in sorted(m.items(), key=lambda x: -x[1]) if v]
             return f"{label}: " + (" · ".join(parts) if parts else "—")
         # the number the dashboard quotes vs the numbers the log tallies: livePeers is
         # getpeerinfo NOW (null → RPC choked, shown as —); the tally counts log EVENTS
         # over the window — after an airgap toggle those diverge wildly, both correct.
         live = d.get("livePeers")
-        counts = (f"<span style='color:#16C784;font-weight:700'>● {N(live) if live is not None else '—'} "
-                  f"peers live now</span> <span style='color:#5a6b7b'>(RPC getpeerinfo)</span>  ·  "
-                  f"log window — <b>{N(len(self._events))}</b> events shown: "
-                  f"<span style='color:#16C784'>connects {N(tally.get('connected',0))}</span> · "
-                  f"<span style='color:#00BFFF'>inbound {N(tally.get('inbound',0))}</span> · "
-                  f"<span style='color:#F7931A'>disconnects {N(tally.get('disconnect',0))}</span> · "
-                  f"<span style='color:#f85149'>failed {N(tally.get('failed',0))}</span>")
+        # rpcCached serves the CACHED getpeerinfo (stale:true, asOf) when RPC is choked —
+        # the console forwards liveStale/liveAsOf; say "cached … ago" instead of "live now"
+        stale = bool(d.get("liveStale")) and live is not None
+        age = fmt_secs(max(0.0, time.time() - (d.get("liveAsOf") or 0) / 1000)) if stale and d.get("liveAsOf") else ""
+        live_lbl = ("cached " + (age + " ago" if age else "(age unknown)")) if stale else "live now"
+        live_col = "#F7931A" if stale else "#16C784"
+        # tally the SAME list the table shows (this client's buffer), not the server's
+        # 200-line window — one sentence, one window; 'connects' includes ⟲ live rows
+        from collections import Counter
+        c = Counter(e.get("kind") for e in self._events)
+        shown = getattr(self, "_shown", len(self._events))
+        counts = (f"<span style='color:{live_col};font-weight:700'>{'◐' if stale else '●'} {N(live) if live is not None else '—'} "
+                  f"peers {live_lbl}</span> <span style='color:#5a6b7b'>(RPC getpeerinfo)</span>  ·  "
+                  f"buffer — <b>{N(shown)}</b> shown of {N(len(self._events))} buffered: "
+                  f"<span style='color:#16C784'>connects {N(c.get('connected',0))}</span> · "
+                  f"<span style='color:#00BFFF'>inbound {N(c.get('inbound',0))}</span> · "
+                  f"<span style='color:#F7931A'>disconnects {N(c.get('disconnect',0))}</span> · "
+                  f"<span style='color:#f85149'>failed {N(c.get('failed',0))}</span>")
         line2 = (seg("transport", {"v2 (encrypted)": tr.get("v2", 0), "v1 (legacy)": tr.get("v1", 0)})
                  + "   |   " + seg("net", nets) + "   |   " + seg("roles", ct))
         line3 = ("local: " + (" · ".join(local) if local else "—"))
@@ -6047,13 +6273,13 @@ class OrdinalsTab(QtWidgets.QWidget):
         self.rdiv = QtWidgets.QSpinBox(); self.rdiv.setRange(0, 38); self.rdiv.setPrefix("div "); gl.addWidget(self.rdiv, 2, 2)
         self.rsup = QtWidgets.QLineEdit("0"); self.rsup.setPlaceholderText("supply"); self.rsup.setFixedWidth(70); gl.addWidget(self.rsup, 2, 3)
         self.rpre = QtWidgets.QLineEdit("0"); self.rpre.setPlaceholderText("premine"); self.rpre.setFixedWidth(70); gl.addWidget(self.rpre, 2, 4)
-        self.rfee = QtWidgets.QDoubleSpinBox(); self.rfee.setRange(0.1, 5000); self.rfee.setValue(2); gl.addWidget(self.rfee, 2, 5)
+        self.rfee = QtWidgets.QDoubleSpinBox(); self.rfee.setRange(0.1, 5000); self.rfee.setValue(2); self.rfee.setSuffix(" sat/vB"); gl.addWidget(self.rfee, 2, 5)
         be = QtWidgets.QPushButton("Dry-run etch"); be.clicked.connect(lambda: self._dry("etch")); gl.addWidget(be, 2, 6)
         bm = QtWidgets.QPushButton("Dry-run mint"); bm.clicked.connect(lambda: self._dry("mint")); gl.addWidget(bm, 2, 7)
         gl.addWidget(QtWidgets.QLabel("send:"), 3, 0)
         self.sto = QtWidgets.QLineEdit(); self.sto.setPlaceholderText("destination address"); gl.addWidget(self.sto, 3, 1, 1, 2)
         self.sout = QtWidgets.QLineEdit(); self.sout.setPlaceholderText("inscription id · sat · '10 RUNE'"); gl.addWidget(self.sout, 3, 3, 1, 2)
-        self.sfee = QtWidgets.QDoubleSpinBox(); self.sfee.setRange(0.1, 5000); self.sfee.setValue(2); gl.addWidget(self.sfee, 3, 5)
+        self.sfee = QtWidgets.QDoubleSpinBox(); self.sfee.setRange(0.1, 5000); self.sfee.setValue(2); self.sfee.setSuffix(" sat/vB"); gl.addWidget(self.sfee, 3, 5)
         bs = QtWidgets.QPushButton("Dry-run send"); bs.clicked.connect(lambda: self._dry("send")); gl.addWidget(bs, 3, 6, 1, 2)
         v.addWidget(box)
         self.go = QtWidgets.QPushButton("⚠ ₿ROADCAST (irreversible — spends a fee)")
@@ -6105,10 +6331,22 @@ class OrdinalsTab(QtWidgets.QWidget):
         spawn_fn(run, on_done=on_done,
                  on_fail=lambda e: self.out.setPlainText(f"bridge error: {e}"))
 
+    SATK = {"cardinal", "ordinal", "runic", "total", "amount", "postage", "balance_sats_seen"}
+    @classmethod
+    def _ann(cls, o):
+        """ord's wallet JSON carries exact integer sats under these keys — label the unit
+        (human) or add the exact ₿ form via btc18 (scientific). Everything else passes through."""
+        if isinstance(o, dict):
+            return {k: ((f"{int(v):,} sat = {btc18(v)} ₿" if DISPLAY["mode"] == "scientific" else f"{int(v):,} sat")
+                        if k in cls.SATK and isinstance(v, int) and not isinstance(v, bool) else cls._ann(v))
+                    for k, v in o.items()}
+        if isinstance(o, list):
+            return [cls._ann(x) for x in o]
+        return o
     def _feedback(self, tag, r):
         stamp = time.strftime("%H:%M:%S")
         self.out.setPlainText(f"[{stamp}] {tag} → {'✓' if r.get('ok') else '✗'} "
-                              f"({r.get('elapsed_ms', '?')} ms)\n" + json.dumps(r, indent=2, default=str))
+                              f"({r.get('elapsed_ms', '?')} ms)\n" + json.dumps(self._ann(r), indent=2, default=str))
         self.status.setText(("● " if r.get("ok") else "○ ") + tag)
         self.status.setStyleSheet("color:%s;font-weight:700" % ("#16C784" if r.get("ok") else "#f85149"))
 
@@ -6189,9 +6427,9 @@ class OrdinalsTab(QtWidgets.QWidget):
             self.status.setText("● ord ready" if ok else "○ ord binary not installed (see report)")
             self.status.setStyleSheet("color:%s;font-weight:700" % ("#16C784" if ok else "#f85149"))
             import shutil as _sh
-            facts = " · ".join(f"{k}: {r[k]}" for k in
-                               ("ord_version", "network", "core_version", "core_running",
-                                "txindex", "can_inscribe", "capable") if r.get(k) is not None)
+            facts = " · ".join((f"core v{r[k]}" if k == "core_version" else f"{k}: {r[k]}") for k in
+                               ("ord_version", "ord_version_ok", "network", "core_version", "core_reachable",
+                                "inscribe_capable", "cookie_present") if r.get(k) is not None)
             self.diag.setText("🩺 ord: " + (_sh.which("ord") or "NOT on PATH — bash bankon-ord/install.sh")
                               + (f" · {facts}" if facts else "") + self._srv_state)
         spawn_fn(o.preflight, on_done=done,
@@ -6207,7 +6445,7 @@ class OrdinalsTab(QtWidgets.QWidget):
         self.status.setText(f"… {method}")
         fn = getattr(o, method)
         spawn_fn(lambda: fn(name),
-                 on_done=lambda r: (self.out.setPlainText(json.dumps(r, indent=2, default=str)),
+                 on_done=lambda r: (self.out.setPlainText(json.dumps(self._ann(r), indent=2, default=str)),
                                     self.status.setText(f"● {method} ok")),
                  on_fail=lambda e: (self.out.setPlainText(str(e)),
                                     self.status.setText(f"○ {method} failed (is `ord` installed & the "
@@ -6311,6 +6549,18 @@ class IceTab(QtWidgets.QWidget):
         self.transport = TransportSwitches("  (shared with ⟲ SPINTRADE)"); v.addWidget(self.transport)
         self.netkeep = IceNetKeep(); v.addWidget(self.netkeep)                 # persistent link + HARD GATE
         self.lan = IceLanForensics(lambda: self.netkeep.state); v.addWidget(self.lan)   # kismet·nmap·sober
+        # 🧩 extensions — one Qt-free file each in bankon-qt/extensions/, rendered by ExtPanel
+        self.ext_panels = []
+        try:
+            from services import ice_ext as _X
+            import importlib.util as _iu
+            _spec = _iu.spec_from_file_location("ice_ext_panel", os.path.join(_X.EXT_DIR, "_panel.py"))
+            _pm = _iu.module_from_spec(_spec); _spec.loader.exec_module(_pm)
+            _fmt = {"fmt_bytes": fmt_bytes, "fmt_rate": fmt_rate, "fmt_bits": fmt_bits, "fmt_secs": fmt_secs, "fmt_temp": fmt_temp}
+            for _m in _X.discover():
+                _pnl = _pm.ExtPanel(_m, fmt=_fmt, spawn_fn=spawn_fn); v.addWidget(_pnl); self.ext_panels.append(_pnl)
+        except Exception as _e:
+            _el = QtWidgets.QLabel(f"🧩 extensions unavailable: {_e}"); _el.setStyleSheet("color:#f85149"); v.addWidget(_el)
         v.addWidget(self._evidence_panel())
         v.addWidget(self._precision_panel())
         v.addWidget(self._txmon_panel())
@@ -6389,7 +6639,8 @@ class IceTab(QtWidgets.QWidget):
         fr = QtWidgets.QFrame(); fr.setStyleSheet("QFrame{border:1px solid #0e3d57;border-radius:6px}")
         fl = QtWidgets.QVBoxLayout(fr)
         hd = QtWidgets.QHBoxLayout()
-        t = QtWidgets.QLabel("📜 Connectivity evidence — .history (rotates at 1 MB × 5)")
+        from services import history_service as H
+        t = QtWidgets.QLabel(f"📜 Connectivity evidence — .history (rotates at {fmt_bytes(H.MAX_BYTES)} × {H.KEEP})")
         t.setStyleSheet("color:#F7931A;font-weight:700;border:0"); hd.addWidget(t, 1)
         self.ev_size = QtWidgets.QLabel("—"); self.ev_size.setStyleSheet("color:#5a6b7b;border:0"); hd.addWidget(self.ev_size)
         fl.addLayout(hd)
@@ -6457,7 +6708,7 @@ class IceTab(QtWidgets.QWidget):
         # measure the gas required — in SAT, from the LOCAL node (no external feed). An ordinal
         # inscription of a 32-byte digest ≈ commit + reveal; ~250 vB total is a safe estimate.
         gas = self._estimate_gas(chain)
-        gas_line = (f"gas ≈ {gas['sat']:,} sat  ({gas['vb']} vB × {gas['rate']} sat/vB)  ·  pay {gas['sat']:,} PAI-sat\n"
+        gas_line = (f"gas ≈ {gas['sat']:,} sat  ({gas['vb']} vB × {gas['rate'].normalize():f} sat/vB)  ·  pay {gas['sat']:,} PAI-sat\n"
                     if gas else "gas: (node fee estimate unavailable — will use node default)\n")
         if QtWidgets.QMessageBox.question(
                 self, "⧉ Ordinal minter — inscribe .history digest",
@@ -6483,12 +6734,12 @@ class IceTab(QtWidgets.QWidget):
         vb = 150 if "OP_RETURN" in chain else 250
         try:
             f = (rpc("estimatesmartfee", [1], timeout=6) or {}).get("feerate")
-            rate = max(1, round(f * 1e5)) if f else None
+            rate = (Decimal(str(f)) * 100_000) if f else None      # BTC/kvB → sat/vB, exact Decimal (no float round)
         except Exception:
             rate = None
         if rate is None:
             return None
-        return {"vb": vb, "rate": rate, "sat": vb * rate}
+        return {"vb": vb, "rate": rate, "sat": int((vb * rate).to_integral_value(ROUND_CEILING))}
     def _minted(self, d, chain, digest):
         d = d or {}
         txid = d.get("txid") or d.get("reveal") or d.get("commit")
@@ -6527,7 +6778,8 @@ class IceTab(QtWidgets.QWidget):
         head = f"⧉ inscription {insc[:18]}… · " if insc else ""
         if where == "mempool":
             fee = (r or {}).get("fees", {}).get("base")
-            self.ev_status.setText(f"{head}tx {txid[:16]}… in mempool (unconfirmed{f', fee {fee} ₿TC' if fee else ''}) — following on local node")
+            sat = int((Decimal(str(fee)) * 10**8).to_integral_value()) if fee is not None else None   # BTC float → exact int sat
+            self.ev_status.setText(f"{head}tx {txid[:16]}… in mempool (unconfirmed{f', fee {sat:,} sat ({btc18(sat)} ₿)' if sat is not None else ''}) — following on local node")
         elif where in ("wallet", "chain"):
             conf = (r or {}).get("confirmations", 0) or 0
             if conf >= 1:
@@ -6548,7 +6800,7 @@ class IceTab(QtWidgets.QWidget):
             for c, val in enumerate(cells):
                 self.ev.setItem(r, c, QtWidgets.QTableWidgetItem(str(val)))
         self.ev.resizeColumnsToContents()
-        self.ev_size.setText(f"{H.size_bytes()/1024:.0f} KiB on disk")
+        self.ev_size.setText(f"{fmt_bytes(H.size_bytes())} on disk")
     def _ev_export(self, fmt):
         from services import history_service as H
         recs = H.read_recent(5000)
@@ -6638,7 +6890,7 @@ class IceTab(QtWidgets.QWidget):
         fl.addWidget(self.txmon_tbl)
         self._txz = None
         self._txbuf = deque(maxlen=8)          # newest txs for the table
-        self._txtimes = deque(maxlen=1200)     # arrival stamps → tx/s over 60 s
+        self._txtimes = deque()                # arrival stamps → tx/s over 60 s (pruned by time, never capped)
         self._txseen = 0; self._txsats = 0; self._txvb = 0
         self._tx_mempool = None                # last RPC getmempoolinfo (the accuracy cross-check)
         self._txtimer = QtCore.QTimer(self); self._txtimer.timeout.connect(self._txmon_render)
@@ -6662,7 +6914,8 @@ class IceTab(QtWidgets.QWidget):
         p = parse_tx(raw)
         if not p: return
         self._txseen += 1; self._txsats += p["out_sats"]; self._txvb += p["vsize"]
-        self._txtimes.append(time.time())
+        now = time.time(); self._txtimes.append(now)
+        while self._txtimes and now - self._txtimes[0] > 60: self._txtimes.popleft()
         p["at"] = datetime.now().strftime("%H:%M:%S")
         self._txbuf.appendleft(p)
     def _txmon_render(self):
@@ -6673,15 +6926,19 @@ class IceTab(QtWidgets.QWidget):
         if self._txticks % 5 == 1:            # cross-check against RPC truth every 5 s
             spawn("getmempoolinfo", self._txmon_mp, timeout=6)
         mp = self._tx_mempool or {}
-        avg = self._txvb // self._txseen if self._txseen else 0
+        if not self._txseen: avg = "—"
+        elif DISPLAY["mode"] == "scientific": avg = dec18(self._txvb, self._txseen, "vB")     # exact mean, 18 dp
+        else: avg = f"{self._txvb // self._txseen:,} vB"
         # same live-vs-events honesty as the net log: ZMQ counts ARRIVALS since enable;
         # RPC counts the CURRENT SET — blocks mining txs out make them diverge, both correct.
         if isinstance(mp.get("size"), int):
-            mpline = f"{mp['size']:,} tx · {mp.get('bytes', 0)/1e6:,.2f} MvB (current set — arrivals minus mined/evicted)"
+            vb = int(mp.get("bytes", 0) or 0)
+            vbs = f"{sci_int(vb, 4)} vB" if DISPLAY["mode"] == "scientific" else f"{vb/1e6:,.2f} MvB (10⁶ vB)"
+            mpline = f"{mp['size']:,} tx · {vbs} (current set — arrivals minus mined/evicted)"
         else:
             mpline = "—"
         self.txmon_stats.setText(
-            f"arrivals since enable   {self._txseen:,} tx  ·  {dec18(rate, 60)} tx/s (60 s)  ·  avg {avg:,} vB\n"
+            f"arrivals since enable   {self._txseen:,} tx  ·  {dec18(rate, 60)} tx/s (60 s)  ·  avg {avg}\n"
             f"Σ outputs observed      {btc18(self._txsats)} ₿  (exact — integer sats, SAT 8 dp native)\n"
             f"mempool now (RPC)       {mpline}")
         self.txmon_tbl.setRowCount(len(self._txbuf))
@@ -6808,9 +7065,9 @@ class IceTab(QtWidgets.QWidget):
         self.cap_status.setText(txt)
         self.cap_status.setStyleSheet("border:0;color:%s" % ("#16C784" if ok else "#f85149"))
         self.cap_launch.setEnabled(ok); self.cap_install.setVisible(not ok)
-    def _cpu_temp(self):
+    def _cpu_temp(self, with_zone=False):
         import glob as _g
-        best = None
+        best, zone = None, None
         for p in _g.glob("/sys/class/thermal/thermal_zone*/temp"):
             try:
                 val = int(open(p).read().strip()) / 1000.0
@@ -6818,7 +7075,16 @@ class IceTab(QtWidgets.QWidget):
                 continue
             if 0 < val < 150 and (best is None or val > best):
                 best = val
-        return best
+                try: zone = open(p.replace("/temp", "/type")).read().strip()
+                except Exception: zone = None
+        return (best, zone) if with_zone else best
+    def set_temp(self, t, zone=None):
+        """The shell's single sampler pushes here; the tab's own 2 s read only fills gaps."""
+        self._temp_ext_ts = time.time()
+        if t is None: return
+        col = "#f85149" if t >= 85 else "#f0a020" if t >= 70 else "#16C784"
+        self.temp.setText(f"CPU: {fmt_temp(t)}" + (f"  ({zone})" if zone else ""))
+        self.temp.setStyleSheet(f"font-size:22px;font-weight:700;color:{col}")
     def refresh(self):
         if not self.isVisible(): return        # no 2s /sys+rfkill probing while the tab is hidden
         # forensic feeds at a gentler cadence (every 5th tick ≈ 10 s): peers for the picker
@@ -6830,10 +7096,8 @@ class IceTab(QtWidgets.QWidget):
             spawn("getnettotals", self._fill_precision, timeout=8)
             spawn("uptime", lambda u, s: setattr(self, "_uptime_s", u), timeout=6)
             self._ev_refresh()
-        t = self._cpu_temp()
-        if t is not None:
-            col = "#f85149" if t >= 85 else "#f0a020" if t >= 70 else "#16C784"
-            self.temp.setText(f"CPU: {t:.0f} °C"); self.temp.setStyleSheet(f"font-size:22px;font-weight:700;color:{col}")
+        if time.time() - getattr(self, "_temp_ext_ts", 0) > 8:      # shell sampler silent → read ourselves
+            t, zone = self._cpu_temp(with_zone=True); self.set_temp(t, zone); self._temp_ext_ts = 0
         states = []
         for kind, label in self.RADIOS:
             try:
@@ -7047,14 +7311,28 @@ class IceNetKeep(QtWidgets.QFrame):
             self.line.setText("link — " + st.get("state", "no wifi device")); self.line.setStyleSheet("border:0;font-family:monospace;color:#f85149")
         else:
             ok = st.get("gw_ok"); col = "#16C784" if ok else "#F7931A" if st.get("airgap") else "#f85149"
+            sig = st.get("signal"); sig_s = f"{sig}%" if sig is not None else "—"      # unknown is '—', never a fabricated 0%
             self.line.setText(f"{st['iface']} ({st.get('driver') or '?'}) · {st['state']} · SSID {st.get('ssid') or '—'} "
-                              f"{st.get('bssid') or ''} ch{st.get('chan') or '?'} {st.get('signal') or 0}% · {st.get('ip') or 'no ip'} "
+                              f"{st.get('bssid') or ''} ch{st.get('chan') or '?'} {sig_s} · {st.get('ip') or 'no ip'} "
                               f"→ gw {st.get('gw') or '—'} {'✓' if ok else '✗'} · power-save {st.get('powersave') or '?'} · profile {st.get('conn') or '—'}")
+            ses = self.wd.session()
+            if ses:
+                pg = st.get("ping") or {}
+                avg = pg.get("avg_ms"); loss = pg.get("loss_pct")
+                if DISPLAY["mode"] == "scientific" and pg.get("sent") and pg.get("recv") is not None:
+                    loss_s = pct18(pg["sent"] - pg["recv"], pg["sent"])              # exact, from the echo counts
+                else:
+                    loss_s = f"{loss}%" if loss is not None else "—"
+                self.line.setText(self.line.text() +
+                    f"\nsession {fmt_secs(ses['uptime_s'])} (since NM activation) · volume ▼{fmt_bytes(ses['rx_B'])} ▲{fmt_bytes(ses['tx_B'])} · "
+                    f"now ▼{fmt_rate(ses['rx_bps'])} ▲{fmt_rate(ses['tx_bps'])} (peak ▼{fmt_rate(ses['peak_rx_bps'])}) · "
+                    f"PHY ▼{fmt_bits(ses.get('rx_mbps'))} ▲{fmt_bits(ses.get('tx_mbps'))} {ses.get('signal_dbm') if ses.get('signal_dbm') is not None else '—'} dBm · "
+                    f"gw loss {loss_s} avg {avg if avg is not None else '—'} ms · iface err {ses.get('errors', 0)} drop {ses.get('dropped', 0)} (since driver load)")
             self.line.setStyleSheet(f"border:0;font-family:'DejaVu Sans Mono',monospace;color:{col}")
         if any(e.get("event") == "verified" for e in ev or []):
             self._checks = self.wd.verified or []; self._render_verify(None)
             spawn("getnetworkinfo", lambda ni, _s: self._render_verify(ni), timeout=8)
-        up = f" · up {int(time.time() - self.wd.up_since)//60} min" if self.wd.up_since and self.wd.was_up else ""
+        up = f" · up {fmt_secs(time.time() - self.wd.up_since)}" if self.wd.up_since and self.wd.was_up else ""
         paused = " · ⏸ paused — the wall has precedence" if self.wd.paused else ""
         svc = self.N.service_state()
         if svc == "active" and self.wd.auto:
@@ -7150,6 +7428,11 @@ class IceLanForensics(QtWidgets.QFrame):
         # ── the tool shelf: one row = one job = one snippet ──
         from services import ice_tools as T
         self.T = T
+        try:
+            from services import ice_ext as _X
+            T.TOOLS[:] = T.TOOLS + [r for r in _X.tools() if r not in T.TOOLS]    # extensions' rows join the shelf
+        except Exception:
+            pass
         self.tbl = QtWidgets.QTableWidget(len(T.TOOLS), 5)
         self.tbl.setHorizontalHeaderLabels(["tool", "one job", "snippet", "status", ""])
         self.tbl.verticalHeader().setVisible(False); self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -7235,8 +7518,9 @@ class IceLanForensics(QtWidgets.QFrame):
         col = {"SECURE": "#16C784", "DEGRADED": "#F7931A", "RISK": "#f85149"}[level]
         st = self._link() or {}
         C = {"info": "#8aa0b4", "warn": "#F7931A", "alert": "#f85149"}
+        sig = st.get("signal")
         return (f"<b style='color:{col};font-size:15px'>LAN posture: {level}</b><br>"
-                f"<b>uplink</b> {st.get('iface') or '—'} · {st.get('state') or '—'} · SSID {st.get('ssid') or '—'} {st.get('signal') or 0}% · "
+                f"<b>uplink</b> {st.get('iface') or '—'} · {st.get('state') or '—'} · SSID {st.get('ssid') or '—'} {f'{sig}%' if sig is not None else '—'} · "
                 f"{st.get('ip') or '—'} → {st.get('gw') or '—'} · power-save {st.get('powersave') or '?'}<br>"
                 f"<b>survey</b> {len(aps)} BSSIDs · <b>census</b> {len(nb)} neighbours · <b>drops 24 h</b> {len(drops)} · <b>listeners</b> {len(ls)}<br><br>"
                 + "<br>".join(f"<span style='color:{C[l]}'>●</span> {t} <span style='color:#5a6b7b'>— {a}</span>" for l, t, a in finds)
@@ -7356,7 +7640,7 @@ class BannerBar(QtWidgets.QFrame):
         self.set_core(None, False, "₿itcoin Core state — probing…")
     def set_diag(self, **parts):
         """Merge diagnostic fragments (block/peers/net/temp) and re-render both banner sides."""
-        self._diag.update({k: v for k, v in parts.items() if v})
+        self._diag.update({k: v for k, v in parts.items() if v is not None})
         d = self._diag
         left = " · ".join(x for x in (f"⛓ {d.get('block')}" if d.get("block") else "",
                                       f"⇶ {d.get('peers')}" if d.get("peers") else "") if x)
@@ -7518,27 +7802,28 @@ class SpintradeTab(QtWidgets.QWidget):
         for k, blocks in (("nextBlock", 1), ("3blk", 3), ("6blk", 6), ("1day", 144)):
             try:
                 f = (rpc("estimatesmartfee", [blocks], timeout=8) or {}).get("feerate")
-                asks[k] = max(1, round(f * 1e5)) if f else None
+                asks[k] = Decimal(str(f)).scaleb(5) if f else None      # exact sat/vB (BTC/kvB × 1e5), no float
             except Exception:
                 asks[k] = None
+        _whole = lambda d: int(d.to_integral_value(rounding=ROUND_CEILING))   # sats are paid whole — round up, never under-quote
         fees, sub = int(st.get("totalfee", 0) or 0), int(st.get("subsidy", 0) or 0)
         work = work_from_bits(int(hdr.get("bits", "0"), 16))
         sat_hash = dec18(fees, work) if work else None
         return {"ok": True, "asOfBlock": st.get("height"),
                 "pairs": [
                     {"pair": "SAT/vB", "book": {"asks": asks,
-                        "floor_minRelay": max(1, round((mp.get("mempoolminfee") or 0) * 1e5))},
+                        "floor_minRelay": Decimal(str(mp.get("mempoolminfee") or 0)).scaleb(5)},   # exact sat/vB
                      "lastFill": {"block": st.get("height"),
                                   "feerate_percentiles_p10_p90": st.get("feerate_percentiles"),
                                   "avg": st.get("avgfeerate"), "unit": "sat/vB"}},
-                    {"pair": "SATPAY", "last": asks["nextBlock"] * 140 if asks.get("nextBlock") else None,
-                     "ladder": {k: (v * 140 if v else None) for k, v in asks.items()}, "typicalVb": 140, "unit": "sat"},
+                    {"pair": "SATPAY", "last": _whole(asks["nextBlock"] * 140) if asks.get("nextBlock") else None,
+                     "ladder": {k: (_whole(v * 140) if v else None) for k, v in asks.items()}, "typicalVb": 140, "unit": "sat"},
                     {"pair": "₿TC/BLOCK", "subsidy": btc18(sub), "fees": btc18(fees),
                      "last": btc18(sub + fees), "lastSat": sub + fees, "unit": "₿TC"},
                     {"pair": "SAT/HASH", "last": sat_hash, "expectedHashes": str(work), "unit": "sat (18 dp)"},
                     {"pair": "₿TC/DAY", "last": btc18(sub * 144), "lastSat": sub * 144, "unit": "₿TC"},
-                    {"pair": "vB/BLOCK", "last": 1000000,
-                     "lastBlockUsed": round((st.get("total_weight") or 0) / 4), "unit": "vB"},
+                    {"pair": "vB/BLOCK", "last": 1000000, "lastBlockWeight": st.get("total_weight"),   # exact WU kept
+                     "lastBlockUsed": (st.get("total_weight") or 0) // 4, "unit": "vB"},
                 ]}
     def _render(self, d, src):
         if not d or not d.get("ok"):
@@ -7552,22 +7837,29 @@ class SpintradeTab(QtWidgets.QWidget):
         lines = []
         sv = P.get("SAT/vB", {})
         b = sv.get("book", {}); a = b.get("asks", {}); lf = sv.get("lastFill", {})
+        def _fr(x):   # sat/vB: exact Decimal from the local RPC path, whole int from WaaS pairs.mjs
+            if x is None or x == "": return "—"
+            if DISPLAY["mode"] == "scientific": return dec18(x)
+            return f"{x:.3f}" if isinstance(x, Decimal) else str(x)
         lines.append("SAT/vB     blockspace market (asks by depth · floor · last fill)")
-        lines.append(f"           asks: next {a.get('nextBlock') or '—'} · 3blk {a.get('3blk') or '—'} · "
-                     f"6blk {a.get('6blk') or '—'} · 1day {a.get('1day') or '—'}   floor {b.get('floor_minRelay','—')}")
+        lines.append(f"           asks: next {_fr(a.get('nextBlock'))} · 3blk {_fr(a.get('3blk'))} · "
+                     f"6blk {_fr(a.get('6blk'))} · 1day {_fr(a.get('1day'))}   floor {_fr(b.get('floor_minRelay'))}")
         lines.append(f"           last fill @ block {lf.get('block','—')}: p10-p90 {lf.get('feerate_percentiles_p10_p90','—')} · avg {lf.get('avg','—')}")
         bb = P.get("₿TC/BLOCK", {})
         _sat = f"   = {bb['lastSat']:,} sat" if bb.get("lastSat") else ""
         lines.append(f"₿TC/BLOCK  reward last block: {bb.get('last','—')} ₿TC{_sat}")
         lines.append(f"           subsidy {bb.get('subsidy','—')} + fees {bb.get('fees','—')}")
         sh = P.get("SAT/HASH", {})
-        lines.append(f"SAT/HASH   {sh.get('last','—')}   (expected hashes {int(sh.get('expectedHashes') or 0):.3e})"
-                     if sh.get("expectedHashes") else f"SAT/HASH   {sh.get('last','—')}")
+        _eh = int(sh.get("expectedHashes") or 0)
+        lines.append(f"SAT/HASH   {sh.get('last','—')}   (expected hashes {sci_int(_eh, 4) if DISPLAY['mode'] == 'scientific' else f'{_eh:.3e}'})"
+                     if _eh else f"SAT/HASH   {sh.get('last','—')}")
         dy = P.get("₿TC/DAY", {})
         _dsat = f"   = {dy['lastSat']:,} sat" if dy.get("lastSat") else ""
         lines.append(f"₿TC/DAY    issuance {dy.get('last','—')} ₿TC{_dsat}")
         vb = P.get("vB/BLOCK", {})
-        lines.append(f"vB/BLOCK   supply {vb.get('last','—'):,} vB · last block used {vb.get('lastBlockUsed') or '—':,} vB")
+        _sup, _used, _wu = vb.get("last"), vb.get("lastBlockUsed"), vb.get("lastBlockWeight")
+        _usedtxt = (dec18(_wu, 4, "vB") if (_wu and DISPLAY["mode"] == "scientific") else f"{_used:,} vB") if _used else "—"
+        lines.append(f"vB/BLOCK   supply {_sup:,} vB · last block used {_usedtxt}" if _sup is not None else "vB/BLOCK   —")
         self.board.setPlainText("\n".join(lines))
         self.src.setText(f"source: {src} · as of block {d.get('asOfBlock','—')} · prices in SAT · exact to 18 dp")
 
@@ -7982,9 +8274,19 @@ class Main(QtWidgets.QMainWindow):
         # bandwidth evidence chip: live in/out KB/s (comparison) + session totals since node
         # start (getnettotals) + uptime — sampled into the .history evidence trail (~1/min)
         self.net_lbl = QtWidgets.QLabel("  ⇅ —"); self.net_lbl.setStyleSheet("color:#8aa0b4; font-family:'DejaVu Sans Mono',monospace; " + CHIP)
-        self.net_lbl.setToolTip("₿andwidth evidence — ▼ in / ▲ out live KB/s · Σ session totals since node start · uptime.\n"
-                                "Sampled to ~/.bankon/.history (1 MB rotation) — delete/shred any time in 🧊 ICE.")
+        self.net_lbl.setToolTip("₿andwidth — two truths, both shown: NODE = ₿itcoin Core's own accounting (getnettotals: "
+                                "▼ in / ▲ out live, Σ since node start, uptime) · LINK = the host's Wi-Fi/LAN interface "
+                                "(kernel counters via 🧊 ICE netkeep: live B/s, PHY rate, signal, session time + volume).\n"
+                                "Sampled to ~/.bankon/.history — delete/shred any time in 🧊 ICE.")
         bar.addWidget(self.net_lbl)
+        # the format switch: actual (human, binary units labelled) ⇄ scientific (exact ints + ≈e, SI rates)
+        self.fmt_btn = QtWidgets.QToolButton(); self.fmt_btn.setCheckable(True)
+        self.fmt_btn.setToolTip("Display format for every number in the shell: ACTUAL (human units, KiB/MiB/GiB, 1-dp temp) "
+                                "⇄ SCIENTIFIC (the exact integer the kernel/RPC returned + ≈ e-notation, B/s, bit/s, seconds, 3-dp temp). "
+                                "Also drives the 📡 Net Log number mode.")
+        DISPLAY["mode"] = QtCore.QSettings("BANKON", "bankon-qt").value("display/fmt", "human")
+        self.fmt_btn.setChecked(DISPLAY["mode"] == "scientific"); self._fmt_label()
+        self.fmt_btn.toggled.connect(self._fmt_toggle); bar.addWidget(self.fmt_btn)
         self.zmq_lbl = QtWidgets.QLabel("  ⚡ zmq —"); self.zmq_lbl.setStyleSheet("color:#5a6b7b; " + CHIP)
         self.zmq_lbl.setToolTip("ZMQ push — real-time block events from bitcoind (no polling)")
         bar.addWidget(self.zmq_lbl)
@@ -8006,7 +8308,7 @@ class Main(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(); self.timer.timeout.connect(self.do_refresh)
         self.health = QtCore.QTimer(); self.health.timeout.connect(self.poll_health); self.health.start(12000)  # gentle
         self.systimer = QtCore.QTimer(); self.systimer.timeout.connect(self.poll_sys); self.systimer.start(5000); self.poll_sys()
-        self._nt_prev = None; self._nt_hist_ts = 0.0; self._uptime_s = None
+        self._nt_prev = None; self._nt_hist_ts = 0.0; self._uptime_s = None; self._nt_last = None
         self.nettimer = QtCore.QTimer(); self.nettimer.timeout.connect(self.poll_net); self.nettimer.start(5000); self.poll_net()
         self.coretimer = QtCore.QTimer(); self.coretimer.timeout.connect(self.poll_coremon); self.coretimer.start(5000); self.poll_coremon()
         self.logt = QtCore.QTimer(); self.logt.timeout.connect(lambda: self.node.load_log() if self.current() is self.node else None); self.logt.start(6000)
@@ -8177,21 +8479,22 @@ class Main(QtWidgets.QMainWindow):
         def ok(b, s):
             self._hb = False
             self.status_lbl.setText(f"  ● node :8332 · block {b:,}" + (" (cached)" if s else "")); self.status_lbl.setStyleSheet("color:#0AC18E; " + CHIP)
-            self.titlebar.set_diag(block=f"{b:,}")
+            self.titlebar.set_diag(block=f"{b:,}" + (" (cached)" if s else ""))
         def bad(e):
             self._hb = False
             if "refus" in e.lower() or "connect" in e.lower():
-                self.status_lbl.setText("  ● node stopped"); self.status_lbl.setStyleSheet("color:#f85149; " + CHIP)
+                self.status_lbl.setText("  ● node stopped"); self.status_lbl.setStyleSheet("color:#f85149; " + CHIP); word = "stopped"
             elif "-28" in e or "warm" in e.lower() or "load" in e.lower():
-                self.status_lbl.setText("  ● node booting…"); self.status_lbl.setStyleSheet("color:#F7931A; " + CHIP)
+                self.status_lbl.setText("  ● node booting…"); self.status_lbl.setStyleSheet("color:#F7931A; " + CHIP); word = "booting"
             else:
-                self.status_lbl.setText("  ● node validating…"); self.status_lbl.setStyleSheet("color:#F7931A; " + CHIP)
+                self.status_lbl.setText("  ● node validating…"); self.status_lbl.setStyleSheet("color:#F7931A; " + CHIP); word = "validating"
+            self.titlebar.set_diag(block=f"— (node {word})", peers="—")      # never show a dead node's last height as live
         spawn("getblockcount", ok, bad, timeout=6)
         # banner diagnostics: live peer count (cheap, warm-cached getnetworkinfo)
         def _bp(ni, _s):
             c, o, i = ni.get("connections"), ni.get("connections_out"), ni.get("connections_in")
             if c is not None:
-                self.titlebar.set_diag(peers=f"{c} peers" + (f" ({o}↑ {i}↓)" if o is not None and i is not None else ""))
+                self.titlebar.set_diag(peers=f"{c} peers" + (f" ({o}↑ {i}↓)" if o is not None and i is not None else "") + (" (cached)" if _s else ""))
         spawn("getnetworkinfo", _bp, timeout=8)
     def poll_coremon(self):
         # Console down ≠ Core down: fall back to a direct loopback probe of :8332 so the
@@ -8234,35 +8537,96 @@ class Main(QtWidgets.QMainWindow):
     def _show_peer_on_map(self, addr):
         self.tabs.setCurrentWidget(self.map)
         self.map.select_addr(addr)
+    def _fmt_label(self):
+        self.fmt_btn.setText(" Σ sci " if DISPLAY["mode"] == "scientific" else " Σ actual ")
+        self.fmt_btn.setStyleSheet("QToolButton{color:%s;font-weight:700;%s}" % ("#00BFFF" if DISPLAY["mode"] == "scientific" else "#8aa0b4", CHIP))
+    def _fmt_toggle(self, on):
+        DISPLAY["mode"] = "scientific" if on else "human"
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("display/fmt", DISPLAY["mode"]); self._fmt_label()
+        try: self.netlog.fmt.setCurrentText("scientific" if on else "human")       # one switch, every surface
+        except Exception: pass
+        if self._nt_last: self._nettotals(*self._nt_last)                           # re-render immediately
+        self.poll_sys()
+        try:
+            nk = self.ice.netkeep
+            if nk.wd.state: nk._on_tick([])                                        # same watchdog sample, new notation
+        except Exception: pass
+        self.do_refresh()                                                          # the visible tab re-renders in the new notation
     def poll_net(self):
         spawn("getnettotals", self._nettotals, timeout=8)
         if self._uptime_s is None or int(time.time()) % 60 < 5:
-            spawn("uptime", lambda u, s: setattr(self, "_uptime_s", u), timeout=6)
+            spawn("uptime", lambda u, s: setattr(self, "_uptime_s", (int(u), time.time()) if not s else None), timeout=6)
     @staticmethod
     def _gb(n): return f"{n/1073741824:.2f} GiB" if n >= 1073741824 else f"{n/1048576:.0f} MiB"
     def _nettotals(self, nt, stale):
-        rin, rout = nt.get("totalbytesrecv", 0), nt.get("totalbytessent", 0)
+        self._nt_last = (nt, stale)
+        rin, rout = int(nt.get("totalbytesrecv", 0)), int(nt.get("totalbytessent", 0))
         tms = nt.get("timemillis", 0)
-        kin = kout = None
-        if self._nt_prev:
+        bin_ = bout = None
+        if self._nt_prev and not stale:
             p_in, p_out, p_t = self._nt_prev
-            dt = max(0.001, (tms - p_t) / 1000.0)
-            if tms > p_t and rin >= p_in:                      # node restart resets totals — skip that delta
-                kin, kout = (rin - p_in) / dt / 1024.0, (rout - p_out) / dt / 1024.0
-        self._nt_prev = (rin, rout, tms)
-        up = self._uptime_s
-        uptxt = (f"up {up//3600}h{(up%3600)//60:02d}" if up and up >= 3600 else (f"up {up//60}m" if up else ""))
-        live = (f"▼{kin:,.1f} ▲{kout:,.1f} KB/s · " if kin is not None else "")
-        self.net_lbl.setText(f"  ⇅ {live}Σ {self._gb(rin)}/{self._gb(rout)}" + (f" · {uptxt}" if uptxt else "")
-                             + (" (cached)" if stale else ""))
-        self.titlebar.set_diag(net=(f"⇅ ▼{kin:,.1f} ▲{kout:,.1f} KB/s" if kin is not None else f"Σ {self._gb(rin)}/{self._gb(rout)}"))
-        self.net_lbl.setStyleSheet(("color:%s; font-family:'DejaVu Sans Mono',monospace; " % ("#16C784" if (kin or 0) + (kout or 0) > 0.5 else "#8aa0b4")) + CHIP)
+            if tms > p_t and rin >= p_in and rout >= p_out:    # node restart resets BOTH totals — skip that delta
+                _dms = tms - p_t
+                bin_, bout = (rin - p_in) * 1000 // _dms, (rout - p_out) * 1000 // _dms   # exact integer B/s (floor)
+        if not stale: self._nt_prev = (rin, rout, tms)
+        # uptime RPC lands ~once a minute: extrapolate the exact seconds between polls; None when it came from a stale cache
+        up = None if not self._uptime_s else self._uptime_s[0] + int(time.time() - self._uptime_s[1])
+        # ── LINK truth from 🧊 ICE netkeep (kernel counters, PHY rate, NM session) ──
+        wd = self.ice.netkeep.wd; lst = wd.state or {}; ses = wd.session() or {}
+        node = (f"node ▼{fmt_rate(bin_)} ▲{fmt_rate(bout)} Σ{fmt_bytes(rin)}/{fmt_bytes(rout)}"
+                if bin_ is not None else f"node Σ{fmt_bytes(rin)}/{fmt_bytes(rout)}") + (f" up {fmt_secs(up)}" if up else "") \
+               + (" (cached)" if stale else "")
+        if ses:
+            link = (f"link ▼{fmt_rate(ses['rx_bps'])} ▲{fmt_rate(ses['tx_bps'])} · {fmt_bits(ses.get('rx_mbps'))}"
+                    + (f" {ses['signal_dbm']} dBm" if ses.get("signal_dbm") is not None else "")
+                    + f" · {fmt_secs(ses['uptime_s'])} ▼{fmt_bytes(ses['rx_B'])} ▲{fmt_bytes(ses['tx_B'])}")
+        else:
+            link = "link " + (lst.get("state") or "—")
+        self.net_lbl.setText(f"  ⇅ {link}  ·  {node}")
+        # banner right side (docks top or bottom): the two live rates, compact
+        self.titlebar.set_diag(net=(f"⇅ link ▼{fmt_rate(ses['rx_bps'])} ▲{fmt_rate(ses['tx_bps'])}" if ses else "⇅ link —")
+                               + (f" · node ▼{fmt_rate(bin_)} ▲{fmt_rate(bout)}" if bin_ is not None else ""))
+        busy = ((bin_ or 0) + (bout or 0) > 512) or (ses and ses["rx_bps"] + ses["tx_bps"] > 2048)
+        self.net_lbl.setStyleSheet(("color:%s; font-family:'DejaVu Sans Mono',monospace; " % ("#16C784" if busy else "#8aa0b4")) + CHIP)
+        # exhaustive tooltip: every number in BOTH notations, with its source
+        pg = lst.get("ping") or {}; c = lst.get("counters") or {}
+        _phy = lambda m: None if m is None else int(round(m * 1e6))             # unknown PHY rate is '—', not 0 bit/s
+        rows = [("node ▼ live", bin_, "B/s", "getnettotals Δ"), ("node ▲ live", bout, "B/s", "getnettotals Δ"),
+                ("node Σ in", rin, "B", "getnettotals"), ("node Σ out", rout, "B", "getnettotals"),
+                ("node uptime", up, "s", "uptime RPC")]
+        if ses:
+            rows += [("link ▼ live", ses["rx_bps"], "B/s", "/sys statistics Δ"), ("link ▲ live", ses["tx_bps"], "B/s", "/sys statistics Δ"),
+                     ("link ▼ peak", ses["peak_rx_bps"], "B/s", "session"), ("link ▲ peak", ses["peak_tx_bps"], "B/s", "session"),
+                     ("session ▼", ses["rx_B"], "B", "since NM activation"), ("session ▲", ses["tx_B"], "B", "since NM activation"),
+                     ("session time", ses["uptime_s"], "s", "connection.timestamp"),
+                     ("iface Σ rx", c.get("rx_bytes"), "B", "since driver load"), ("iface Σ tx", c.get("tx_bytes"), "B", "since driver load"),
+                     ("PHY rx", _phy(ses.get("rx_mbps")), "bit/s", "iw link"), ("PHY tx", _phy(ses.get("tx_mbps")), "bit/s", "iw link"),
+                     ("signal", ses.get("signal_dbm"), "dBm", "iw link"),
+                     ("gw loss", (pct18(pg["sent"] - pg["recv"], pg["sent"]) if DISPLAY["mode"] == "scientific" else f"{pg.get('loss_pct')} %")
+                                 if pg.get("sent") and pg.get("recv") is not None else pg.get("loss_pct"), "" if pg.get("sent") else "%", "ping -c3"),
+                     ("gw RTT avg", pg.get("avg_ms"), "ms", "ping -c3"), ("errors", ses.get("errors"), "", "/sys"), ("dropped", ses.get("dropped"), "", "/sys")]
+        def _hb(n):   # mode-independent human form (GiB/MiB/KiB) for the 'actual' column
+            n = int(n)
+            for unit, div in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+                if n >= div: return f"{n / div:.2f} {unit}"
+            return f"{n} B"
+        def both(v, u):
+            if v is None: return "—"
+            if u == "B": return f"{_hb(v)}  |  {int(v):,} B"
+            if u == "B/s": return f"{_hb(v)}/s  |  {int(v):,} B/s"
+            if u == "s": return f"{human_dt(v)}  |  {int(v):,} s"
+            if u == "bit/s": return f"{v/1e6:.1f} Mbit/s  |  {int(v):,} bit/s"
+            return f"{v} {u}".strip()
+        tip = "\n".join(f"{k:13} {both(v, u):42} ← {src}" for k, v, u, src in rows)
+        self.net_lbl.setToolTip("₿andwidth — actual | exact (every row, both notations)\n" + tip +
+                                "\n\nNODE = ₿itcoin Core's accounting · LINK = the host interface via 🧊 ICE netkeep · toggle Σ for the chip's notation")
         # evidence trail: one bandwidth sample a minute into .history (self-pruning, shreddable)
-        if time.time() - self._nt_hist_ts > 60 and kin is not None:
+        if time.time() - self._nt_hist_ts > 60 and bin_ is not None:
             self._nt_hist_ts = time.time()
             from services import history_service as H
-            H.append("net", inKBs=round(kin, 2), outKBs=round(kout, 2),
-                     totalInB=rin, totalOutB=rout, uptimeS=up)
+            H.append("net", inBps=bin_, outBps=bout, totalInB=rin, totalOutB=rout, uptimeS=up,
+                     linkRxBps=ses.get("rx_bps"), linkTxBps=ses.get("tx_bps"), linkSessionS=ses.get("uptime_s"),
+                     linkRxB=ses.get("rx_B"), linkTxB=ses.get("tx_B"), phyRxMbps=ses.get("rx_mbps"), signalDbm=ses.get("signal_dbm"))
             spawn_fn(lambda: fetch_json("/api/netactivity?n=30"), self._hist_events)
     def _hist_events(self, d):
         """Connect/disconnect/inbound events from the node log → .history (deduped)."""
@@ -8277,15 +8641,26 @@ class Main(QtWidgets.QMainWindow):
                      at=e.get("time") or "", text=(e.get("text") or "").strip()[:90])
         if len(seen) > 4000: self._ev_seen = set(list(seen)[-2000:])
     def poll_sys(self):
-        # Console down ≠ blind: fall back to the same /sys thermal zones ICE reads, so the
-        # banner's 🌡 diagnostic stays live without any Console
-        def _local_temp(_e):
-            t = self.ice._cpu_temp()
-            if t is not None: self.titlebar.set_diag(temp=f"{t:.0f}°C")
-        spawn_fn(lambda: fetch_json("/api/system"), self._sys, _local_temp)
+        # ONE sampler for the whole shell: the temperature is read LOCALLY from /sys (millidegree
+        # resolution, hottest zone, zone named) at the same instant for every surface; the Console
+        # contributes cpu% / load / memory. Console down ≠ blind — the local part still flows.
+        def work():
+            t, zone = self.ice._cpu_temp(with_zone=True)
+            try: d = fetch_json("/api/system") or {}
+            except Exception: d = {}
+            d = dict(d); d["ok"] = True
+            if t is not None: d["tempC"], d["tempLabel"] = t, zone
+            try:                                              # exact integer truth for Σ sci: kB from /proc/meminfo
+                mi = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if ":" in l}
+                d["memTotalKiB"], d["memAvailKiB"] = mi["MemTotal"], mi["MemAvailable"]
+            except Exception: pass
+            return d
+        spawn_fn(work, self._sys)
     def _sys(self, d):
         if not d or not d.get("ok"): return
         cpu, t, mem = d.get("cpuPct"), d.get("tempC"), d.get("memUsedPct")
+        self.ov._fill_sys(d)                              # Overview: same reading, same instant
+        self.ice.set_temp(t, d.get("tempLabel"))           # 🧊 ICE: same reading, same instant
         # temperature severity (your calibration): comfortable working zone = ₿itcoin orange (fine at
         # 92°C); 96°C = concern; 99°C+ = DANGEROUS red. Cool/idle stays green.
         col, sev, weight = "#16C784", "", "normal"
@@ -8293,12 +8668,19 @@ class Main(QtWidgets.QMainWindow):
             if t >= 99:   col, sev, weight = "#ff2b2b", "  ⚠ DANGEROUS", "bold"   # RED
             elif t >= 96: col, sev          = "#FF5E3A", "  concern"               # red-orange
             elif t >= 85: col, sev          = "#F7931A", "  HOT"                   # ₿itcoin orange (comfortable working @92)
-        parts = [f"🖥 cpu {cpu}%"]
-        if t is not None: parts.append(f"🌡 {t}°C{sev}")
-        if mem is not None: parts.append(f"mem {mem}%")
+        _sci = DISPLAY["mode"] == "scientific"
+        _cpu = pct18(d.get("cpuBusyJiffies"), d.get("cpuTotalJiffies")) if _sci and d.get("cpuTotalJiffies") else f"{cpu}%"
+        parts = [f"🖥 cpu {_cpu}" if cpu is not None else "🖥 cpu —"]
+        if t is not None: parts.append(f"🌡 {fmt_temp(t)}{sev}")
+        if _sci and d.get("memTotalKiB"):
+            _usedk = d["memTotalKiB"] - d["memAvailKiB"]
+            parts.append(f"mem {pct18(_usedk, d['memTotalKiB'])} ({fmt_bytes(_usedk * 1024)})")   # exact: /proc/meminfo kB
+        elif mem is not None: parts.append(f"mem {mem}%")
         self.sys_lbl.setText("  " + " · ".join(parts))
+        self.sys_lbl.setToolTip(f"Host — cpu/mem from the Console (/api/system); temperature read locally from "
+                                f"/sys/class/thermal, hottest zone = {d.get('tempLabel') or '?'}, one sampler for every surface.")
         self.sys_lbl.setStyleSheet(f"color:{col}; font-weight:{weight}; " + CHIP)
-        if t is not None: self.titlebar.set_diag(temp=f"{t:.0f}°C")
+        if t is not None: self.titlebar.set_diag(temp=fmt_temp(t))
         # thermal protection: at/above the chosen temp, pause the pruned node to cool down
         thr = self.pausetemp.value()
         if t is not None and t >= thr and not self._thermal_paused:

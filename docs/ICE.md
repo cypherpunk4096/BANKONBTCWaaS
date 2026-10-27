@@ -75,6 +75,13 @@ a headless systemd user unit:
 - **Systematic retry** — exponential backoff (5 s ×2 → 60 s cap, ±20 % jitter) up an escalation
   **ladder**: `profile` (`nmcli connection up`) → `device` (disconnect/connect) → `radio`
   (`nmcli radio wifi off/on`) → `driver` (`modprobe -r`/`modprobe`, **opt-in**, pkexec, Qt only).
+- **Measurement while up** — session time from NetworkManager's own activation timestamp
+  (`connection.timestamp`, honest even if the watchdog started later), volume from the kernel's
+  interface counters (`/sys/class/net/<iface>/statistics`, exact integers: session bytes and
+  lifetime bytes), live throughput from counter deltas with session peaks, the negotiated PHY rate
+  and signal (`iw dev … link`), errors/drops, and the gateway loss/RTT. One `sample` event a minute
+  carries all of it into `.history`; a `drop` carries the session's duration, volume and peaks.
+  These feed the shell's ⇅ chip and the banner's right-hand diagnostics (see QTbankonQT.md).
 - **Verification after restore** — gateway · internet (ICMP 9.9.9.9) · DNS (a Core seed) · **Tor
   SOCKS** when `bitcoin.conf` says the node uses it · **Core P2P** (`getnetworkinfo`: peers in/out,
   `networkactive`, reachable nets). An `onlynet=onion` node is not asked for clearnet answers.
