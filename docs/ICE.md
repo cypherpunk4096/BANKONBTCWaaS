@@ -106,6 +106,33 @@ a headless systemd user unit:
 CLI (no Qt): `python3 bankon-qt/services/ice_netkeep.py [--status | --verify | --drops 24 |
 --gate plan|down|up | --install --every 5 | --remove | --watch]`.
 
+### B3. reach — inbound reachability, every path as an option · 🔌 Connections
+Outbound connections carry the chain; **inbound** makes the node a participant others can dial.
+`services/ice_reach.py` probes every path honestly and the 🔌 **Connections** dialog
+(`bankon-qt/ice_connections.py`, button in the ICE tab) turns them into options:
+
+| path | the host can… | state source |
+|---|---|---|
+| IPv4 router forward → :8333 | only verify (inbound count) — set in the router UI | `getnetworkinfo.connections_in` |
+| IPv6 firewall pinhole | only verify — router UI | global IPv6 + `localaddresses` |
+| PCP / NAT-PMP (`-natpmp`, Core default) | observe Core's attempts | `debug.log` `pcp:` lines + a NAT-PMP probe of the gateway |
+| UPnP | say so (Core ≥ v29 has no UPnP client) | SSDP probe |
+| **Tor onion service** | **enable** — one pkexec: tor · ControlPort with a hashed password · `listenonion=1` `torcontrol=127.0.0.1:9051` `torpassword` `onion=127.0.0.1:9050` · Core restart | tor unit · :9050/:9051 · `localaddresses` `.onion` · `networks.onion.reachable` |
+| I2P | **enable** — i2pd + SAM bridge · `i2psam=127.0.0.1:7656` · Core restart | i2pd unit · conf |
+| ufw 8333/tcp | **enable** — `ufw allow 8333/tcp` | rules file / `ufw status` |
+| rented endpoint (VPS/VPN port) | documented only | — |
+
+**Onion self-test** — the one inbound test that needs no outside help: dial our own `.onion` through
+Tor's SOCKS; a connect proves the hidden service answers. Enabled and proven on this host 2026-10-27
+(`rx6aafds…pid.onion:8333`, `networks.onion.reachable = true`).
+
+The dialog's other pages: **📶 Wi-Fi** (scan with BSSID/channel/signal/security, connect — passphrase
+never logged, saved profiles with autoconnect · priority · retries ∞ · power-save off · **BSSID pin**
+as evil-twin defence · forget), **⇶ Peers** (`addnode` add / onetry / remove with connected state),
+**🩺 Diagnostics** (link · gateway · route · internet · DNS · MTU · PHY · errors · drops 24 h — all from
+`ping`, `ip`, `getent`, `iw`; copy as text) plus netkeep's verify. Every action is `.history`
+evidence (`ice-connections`). The `reach` extension shows the same truth as a panel.
+
 ### C. Firewall (ufw) — the software wall
 ICE is Intrusion Countermeasure Electronics; it controls the **firewall** directly. The Network-wall
 section shows a live `🛡 firewall (ufw)` status (active/inactive + rule count, refreshed ~12 s) with

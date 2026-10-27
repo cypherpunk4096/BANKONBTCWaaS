@@ -1,0 +1,235 @@
+"""🔌 Connections — the ICE dialog for setting up connections and reading their diagnostics.
+
+Four pages, every number honest, every action a single task evidenced to .history:
+  📶 Wi-Fi        scan (SSID · BSSID · channel · signal · security · in use) · connect (password
+                  never logged) · saved profiles (autoconnect, priority, retries, power-save, BSSID pin)
+  🌐 Reachability every inbound path as an option with its live state (IPv4 forward · IPv6 pinhole ·
+                  PCP · UPnP · Tor onion · I2P · ufw · tunnel) + one button per path the host can act on
+                  + the onion SELF-TEST (dial our own .onion through Tor)
+  ⇶ Peers         manual peers (addnode add / onetry / remove) with connected state
+  🩺 Diagnostics  link · gateway · route · internet · DNS · MTU · PHY · errors · drops — from ping,
+                  ip, getent, iw; re-run on demand; copy as text
+Qt only here; everything it calls lives in services/ice_netkeep.py · ice_lan.py · ice_reach.py."""
+import time
+from PySide6 import QtCore, QtWidgets, QtGui
+
+OK, WARN, BAD, DIM = "#16C784", "#F7931A", "#f85149", "#5a6b7b"
+STATE_COL = {"working": OK, "configured": WARN, "installed": WARN, "candidate": WARN, "available": DIM,
+             "unknown": DIM, "unsupported": DIM, "error": BAD, "blocked": BAD, "manual": DIM, "no-ipv6": DIM, "router-has-igd": WARN}
+
+
+def _mono(w):
+    w.setStyleSheet("font-family:'DejaVu Sans Mono',monospace"); return w
+
+
+class ConnectionsDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None, spawn_fn=None, fmt=None):
+        super().__init__(parent)
+        self.setWindowTitle("🔌 ICE — Connections: set up · reach · diagnose"); self.resize(980, 640)
+        self._spawn = spawn_fn; self._fmt = fmt or {}
+        from services import ice_netkeep as N, ice_lan as L, ice_reach as R
+        self.N, self.L, self.R = N, L, R
+        lay = QtWidgets.QVBoxLayout(self)
+        self.tabs = QtWidgets.QTabWidget(); lay.addWidget(self.tabs, 1)
+        self.tabs.addTab(self._wifi_page(), "📶 Wi-Fi")
+        self.tabs.addTab(self._reach_page(), "🌐 Reachability")
+        self.tabs.addTab(self._peers_page(), "⇶ Peers")
+        self.tabs.addTab(self._diag_page(), "🩺 Diagnostics")
+        self.status = QtWidgets.QLabel("every action here is a single task and is recorded in the ICE .history")
+        self.status.setStyleSheet(f"color:{DIM}"); self.status.setWordWrap(True); lay.addWidget(self.status)
+        self.tabs.currentChanged.connect(self._on_tab)
+        QtCore.QTimer.singleShot(300, self._wifi_scan)
+    # ---- plumbing ----
+    def _bg(self, work, done):
+        if self._spawn: self._spawn(work, done, lambda e: self._say(f"failed: {e}", BAD))
+        else: done(work())
+    def _say(self, msg, col=DIM):
+        self.status.setText(msg); self.status.setStyleSheet(f"color:{col}")
+    def _ev(self, **f):
+        try:
+            from services import history_service as H; H.append("ice-connections", **f)
+        except Exception: pass
+    def _on_tab(self, i):
+        (self._wifi_scan, self._reach_refresh, self._peers_refresh, self._diag_run)[i]() if i < 4 else None
+    @staticmethod
+    def _table(cols):
+        t = QtWidgets.QTableWidget(0, len(cols)); t.setHorizontalHeaderLabels(cols); t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers); t.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        t.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Interactive)        # HD3000 rule
+        return t
+    @staticmethod
+    def _fill(t, rows, colors=None):
+        t.setUpdatesEnabled(False); t.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, val in enumerate(row):
+                it = QtWidgets.QTableWidgetItem("—" if val is None else str(val))
+                if colors and colors[r]: it.setForeground(QtGui.QColor(colors[r]))
+                t.setItem(r, c, it)
+        t.resizeColumnsToContents(); t.setUpdatesEnabled(True)
+    # ================= 📶 Wi-Fi =================
+    def _wifi_page(self):
+        w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)
+        top = QtWidgets.QHBoxLayout()
+        self.w_scan = QtWidgets.QPushButton("👁 rescan"); self.w_scan.clicked.connect(lambda: self._wifi_scan(True)); top.addWidget(self.w_scan)
+        self.w_note = QtWidgets.QLabel("networks in range — NetworkManager scan list"); self.w_note.setStyleSheet(f"color:{DIM}"); top.addWidget(self.w_note, 1)
+        v.addLayout(top)
+        self.w_tbl = self._table(["", "SSID", "BSSID", "ch", "signal", "security"]); v.addWidget(self.w_tbl, 2)
+        self.w_tbl.itemSelectionChanged.connect(self._wifi_pick)
+        row = QtWidgets.QHBoxLayout()
+        self.w_ssid = QtWidgets.QLineEdit(); self.w_ssid.setPlaceholderText("SSID (pick above or type a hidden one)"); row.addWidget(self.w_ssid, 2)
+        self.w_psk = QtWidgets.QLineEdit(); self.w_psk.setPlaceholderText("passphrase (never logged)"); self.w_psk.setEchoMode(QtWidgets.QLineEdit.Password); row.addWidget(self.w_psk, 2)
+        self.w_hidden = QtWidgets.QCheckBox("hidden"); row.addWidget(self.w_hidden)
+        b = QtWidgets.QPushButton("🔗 connect"); b.clicked.connect(self._wifi_connect); row.addWidget(b)
+        v.addLayout(row)
+        hd = QtWidgets.QLabel("saved profiles — the persistence settings netkeep relies on"); hd.setStyleSheet(f"color:{WARN};font-weight:700"); v.addWidget(hd)
+        self.p_tbl = self._table(["profile", "SSID", "autoconnect", "priority", "retries", "power-save", "BSSID pin", "last activated"]); v.addWidget(self.p_tbl, 2)
+        prow = QtWidgets.QHBoxLayout()
+        for label, fn, tip in (("▲ up", lambda: self._profile_act("up"), "nmcli connection up"),
+                               ("▼ down", lambda: self._profile_act("down"), "nmcli connection down"),
+                               ("♾ retries forever", lambda: self._profile_set(retries=0), "autoconnect-retries 0"),
+                               ("⚡ power-save off", lambda: self._profile_set(powersave=2), "802-11-wireless.powersave 2"),
+                               ("⬆ priority +10", lambda: self._profile_set(priority=10), "autoconnect-priority 10"),
+                               ("📌 pin BSSID", self._profile_pin, "pin the profile to the BSSID currently in use (evil-twin defence)"),
+                               ("🗑 forget", lambda: self._profile_act("delete"), "nmcli connection delete")):
+            b = QtWidgets.QPushButton(label); b.setToolTip(tip); b.clicked.connect(fn); prow.addWidget(b)
+        prow.addStretch(1); v.addLayout(prow)
+        return w
+    def _wifi_scan(self, rescan=False):
+        self.w_note.setText("scanning…" if rescan else "reading scan list…")
+        def work():
+            st = self.N.link_state(); aps = self.L.wifi_survey(st.get("iface"), rescan=rescan)
+            profs = [(n, self.N.profile_detail(n)) for n, _a, _r, _p in self.N.wifi_profiles()]
+            return st, aps, profs
+        def done(res):
+            st, aps, profs = res; self._aps = aps
+            self._fill(self.w_tbl, [["★" if a["in_use"] else "", a["ssid"] or "<hidden>", a["bssid"], a["chan"], f"{a['signal']}%", a["security"]] for a in aps],
+                       [OK if a["in_use"] else (WARN if a["security"] == "open" else None) for a in aps])
+            rows, cols = [], []
+            for n, d in profs:
+                ts = d.get("timestamp"); when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(ts))) if ts and ts.isdigit() and int(ts) > 0 else "—"
+                ps = {"2": "off", "3": "on", "default": "default (NM: on)", "0": "default"}.get(d.get("powersave", ""), d.get("powersave", "—"))
+                rows.append([n, d.get("ssid", "—"), d.get("autoconnect", "—"), d.get("autoconnect-priority", "—"),
+                             "∞" if d.get("autoconnect-retries") == "0" else d.get("autoconnect-retries", "—"), ps, d.get("bssid") or "—", when])
+                cols.append(OK if n == st.get("conn") else None)
+            self._fill(self.p_tbl, rows, cols)
+            self.w_note.setText(f"{len(aps)} networks in range · {len(profs)} saved profiles · connected: {st.get('ssid') or '—'} on {st.get('iface') or '—'}")
+        self._bg(work, done)
+    def _wifi_pick(self):
+        r = self.w_tbl.currentRow()
+        if r >= 0 and hasattr(self, "_aps") and r < len(self._aps): self.w_ssid.setText(self._aps[r]["ssid"])
+    def _wifi_connect(self):
+        ssid = self.w_ssid.text().strip()
+        if not ssid: self._say("enter or pick an SSID", WARN); return
+        psk = self.w_psk.text() or None; hidden = self.w_hidden.isChecked(); self._say(f"connecting to {ssid}…")
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="wifi-connect", ssid=ssid, ok=ok)
+            self.w_psk.clear(); QtCore.QTimer.singleShot(2500, self._wifi_scan)
+        self._bg(lambda: self.N.wifi_connect(ssid, psk, hidden=hidden), done)
+    def _profile_name(self):
+        r = self.p_tbl.currentRow()
+        return self.p_tbl.item(r, 0).text() if r >= 0 and self.p_tbl.item(r, 0) else None
+    def _profile_act(self, what):
+        n = self._profile_name()
+        if not n: self._say("select a profile", WARN); return
+        if what == "delete" and QtWidgets.QMessageBox.question(self, "forget profile", f"Delete the saved profile '{n}'?") != QtWidgets.QMessageBox.Yes: return
+        fn = {"up": self.N.profile_up, "down": self.N.profile_down, "delete": self.N.profile_delete}[what]
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action=f"profile-{what}", profile=n, ok=ok)
+            QtCore.QTimer.singleShot(2000, self._wifi_scan)
+        self._bg(lambda: fn(n), done)
+    def _profile_set(self, **kw):
+        n = self._profile_name()
+        if not n: self._say("select a profile", WARN); return
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="profile-set", profile=n, ok=ok, **kw)
+            self._wifi_scan()
+        self._bg(lambda: self.N.profile_set(n, **kw), done)
+    def _profile_pin(self):
+        st = self.N.link_state(); n = self._profile_name() or st.get("conn")
+        if not n or not st.get("bssid"): self._say("connect first — the pin uses the BSSID in use", WARN); return
+        self._profile_set(bssid=st["bssid"])
+    # ================= 🌐 Reachability =================
+    def _reach_page(self):
+        w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)
+        self.r_head = QtWidgets.QLabel("probing…"); self.r_head.setStyleSheet("font-weight:700"); v.addWidget(self.r_head)
+        self.r_tbl = self._table(["path", "state", "what we know", "action"]); v.addWidget(self.r_tbl, 1)
+        row = QtWidgets.QHBoxLayout()
+        for label, fn, tip in (("↻ refresh", self._reach_refresh, "re-probe every path"),
+                               ("🧅 enable Tor onion", lambda: self._reach_act("onion"), "install tor · ControlPort (hashed password) · bitcoin.conf listenonion/torcontrol/onion · restart Core — one pkexec prompt"),
+                               ("🧪 onion self-test", self._onion_test, "dial our own .onion through Tor's SOCKS — proves inbound over Tor without outside help"),
+                               ("🌀 enable I2P", lambda: self._reach_act("i2p"), "install i2pd with the SAM bridge · bitcoin.conf i2psam · restart Core"),
+                               ("🛡 ufw allow 8333", lambda: self._reach_act("ufw"), "ufw allow 8333/tcp (v4+v6)")):
+            b = QtWidgets.QPushButton(label); b.setToolTip(tip); b.clicked.connect(fn); row.addWidget(b)
+        row.addStretch(1); v.addLayout(row)
+        note = QtWidgets.QLabel("Inbound = others can dial us. Outbound already carries the chain; inbound makes this node a full participant others can reach. "
+                                "IPv4 forward and IPv6 pinhole live in the router UI — the host can only verify them (inbound count). Tor needs no router.")
+        note.setWordWrap(True); note.setStyleSheet(f"color:{DIM}"); v.addWidget(note)
+        return w
+    def _reach_refresh(self):
+        self.r_head.setText("probing every path…")
+        def done(p):
+            nets = " · ".join(f"{k} {'✓' if v else '✗'}" for k, v in (p.get("networks") or {}).items())
+            self.r_head.setText(f"inbound {p['inbound'] if p['inbound'] is not None else '—'} · outbound {p['outbound'] if p['outbound'] is not None else '—'} · "
+                                f"reachable nets: {nets or '—'} · advertised: {', '.join(p['local'][:2]) or '—'}")
+            self._fill(self.r_tbl, [[x["name"], x["state"], x["detail"], x["action"]] for x in p["paths"]],
+                       [STATE_COL.get(x["state"]) for x in p["paths"]])
+        self._bg(self.R.probe, done)
+    def _reach_act(self, what):
+        label = {"onion": "Tor onion service", "i2p": "I2P", "ufw": "ufw allow 8333/tcp"}[what]
+        if what in ("onion", "i2p") and QtWidgets.QMessageBox.question(self, label, f"Enable {label}?\n\nThis installs the package, writes its config, appends to bitcoin.conf and RESTARTS Bitcoin Core (a few minutes offline). One pkexec prompt.") != QtWidgets.QMessageBox.Yes:
+            return
+        self._say(f"{label}: working — authorize in the pkexec prompt…", WARN)
+        fn = {"onion": self.R.enable_onion, "i2p": self.R.enable_i2p, "ufw": self.R.allow_ufw}[what]
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action=f"reach-{what}", ok=ok, detail=msg[:300]); self._reach_refresh()
+        self._bg(fn, done)
+    def _onion_test(self):
+        self._say("dialling our own onion through Tor (up to 25 s)…", WARN)
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ " if ok is False else "… ") + msg, OK if ok else BAD if ok is False else WARN); self._ev(action="onion-selftest", ok=ok, detail=msg[:300])
+        self._bg(self.R.onion_selftest, done)
+    # ================= ⇶ Peers =================
+    def _peers_page(self):
+        w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)
+        hd = QtWidgets.QLabel("manual peers — addnode (kept across restarts via bitcoin.conf only if you add them there too)"); hd.setStyleSheet(f"color:{DIM}"); v.addWidget(hd)
+        self.pe_tbl = self._table(["peer", "connected", "resolved addresses"]); v.addWidget(self.pe_tbl, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.pe_addr = QtWidgets.QLineEdit(); self.pe_addr.setPlaceholderText("host:port · ip:port · xyz.onion:8333"); row.addWidget(self.pe_addr, 2)
+        for label, mode in (("＋ add", "add"), ("↗ onetry", "onetry"), ("－ remove", "remove")):
+            b = QtWidgets.QPushButton(label); b.clicked.connect(lambda _c, m=mode: self._peer_act(m)); row.addWidget(b)
+        b = QtWidgets.QPushButton("↻"); b.clicked.connect(self._peers_refresh); row.addWidget(b)
+        v.addLayout(row); return w
+    def _peers_refresh(self):
+        def done(rows):
+            self._fill(self.pe_tbl, [[r["addr"], "✓" if r["connected"] else "✗", r["via"] or "—"] for r in rows], [OK if r["connected"] else DIM for r in rows])
+        self._bg(self.R.manual_peers, done)
+    def _peer_act(self, mode):
+        addr = self.pe_addr.text().strip() or (self.pe_tbl.item(self.pe_tbl.currentRow(), 0).text() if self.pe_tbl.currentRow() >= 0 else "")
+        if not addr: self._say("enter a peer address", WARN); return
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="addnode", mode=mode, addr=addr, ok=ok); self._peers_refresh()
+        self._bg(lambda: self.R.addnode(addr, mode), done)
+    # ================= 🩺 Diagnostics =================
+    def _diag_page(self):
+        w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)
+        row = QtWidgets.QHBoxLayout()
+        b = QtWidgets.QPushButton("▶ run diagnostics"); b.clicked.connect(self._diag_run); row.addWidget(b)
+        b = QtWidgets.QPushButton("📋 copy"); b.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(self.d_text.toPlainText())); row.addWidget(b)
+        b = QtWidgets.QPushButton("🔁 verify (netkeep)"); b.setToolTip("gateway · internet · DNS · Tor SOCKS · (Core P2P in the netkeep panel)"); b.clicked.connect(self._diag_verify); row.addWidget(b)
+        row.addStretch(1); v.addLayout(row)
+        self.d_tbl = self._table(["check", "", "detail"]); v.addWidget(self.d_tbl, 1)
+        self.d_text = QtWidgets.QPlainTextEdit(); self.d_text.setReadOnly(True); self.d_text.setMaximumHeight(140); _mono(self.d_text); v.addWidget(self.d_text)
+        return w
+    def _diag_run(self):
+        self._say("running diagnostics (ping · ip · getent · iw)…")
+        def done(rows):
+            self._fill(self.d_tbl, [[k, "✓" if ok else "✗" if ok is False else "?", d] for k, ok, d in rows], [OK if ok else BAD if ok is False else DIM for _k, ok, _d in rows])
+            self.d_text.setPlainText(time.strftime("%Y-%m-%d %H:%M:%S ") + "ICE diagnostics\n" + "\n".join(f"{k:10} {'OK ' if ok else 'BAD' if ok is False else 'n/a'}  {d}" for k, ok, d in rows))
+            bad = [k for k, ok, _d in rows if ok is False]; self._say(("✗ attention: " + ", ".join(bad)) if bad else "✓ every check passed", BAD if bad else OK)
+            self._ev(action="diagnostics", bad=bad)
+        self._bg(self.N.diagnostics, done)
+    def _diag_verify(self):
+        def done(rows):
+            self._fill(self.d_tbl, [[k, "✓" if ok else "✗" if ok is False else "n/a", d] for k, ok, d in rows], [OK if ok else BAD if ok is False else DIM for _k, ok, _d in rows])
+            self.d_text.setPlainText("\n".join(f"{k:9} {'✓' if ok else '✗' if ok is False else 'n/a'}  {d}" for k, ok, d in rows))
+        self._bg(self.N.verify, done)

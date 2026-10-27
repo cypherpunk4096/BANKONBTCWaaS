@@ -4,6 +4,30 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 **bankon-vault** (`bankon_vault.core.VAULT_VERSION`), **bankon-ord** (`bankon_ord.__version__`),
 **bankonOS installer** (`bankonos/install.sh`).
 
+## 2026-10-27 — 🔌 ICE Connections: reachability as options · Tor onion enabled · Wi-Fi setup · diagnostics
+
+- **Inbound reachability** (`services/ice_reach.py`, `extensions/reach.py`): every path probed
+  honestly — IPv4 router forward (verify only), IPv6 pinhole (verify only), PCP/NAT-PMP (Core's own
+  attempts from debug.log + a gateway probe), UPnP (Core ≥ v29 has none), **Tor onion service**
+  (one-click enable: tor, ControlPort with hashed password, bitcoin.conf, Core restart via the user
+  unit), **I2P** (i2pd + SAM), ufw 8333/tcp, rented endpoint (documented). **Onion self-test** dials
+  our own .onion through Tor's SOCKS — inbound proof without outside help.
+- **Enabled and proven on this host**: tor installed, ControlPort 9051, `listenonion=1 · torcontrol ·
+  onion=` in bitcoin.conf, Core restarted; Core published its .onion, `networks.onion.reachable=true`,
+  self-test connected. The Rogers gateway answers neither UPnP nor NAT-PMP, so IPv4 inbound still
+  needs the router forward; Tor inbound does not.
+- **🔌 Connections dialog** (`bankon-qt/ice_connections.py`, button in the ICE tab): 📶 Wi-Fi scan
+  (SSID · BSSID · ch · signal · security · in use), connect (passphrase never logged), saved-profile
+  hygiene (autoconnect, priority, retries ∞, power-save off, **BSSID pin**, forget) · 🌐 Reachability
+  table with one button per actionable path · ⇶ manual peers (addnode add / onetry / remove) ·
+  🩺 Diagnostics (link · gateway · route · internet · DNS · MTU · PHY · errors · drops 24 h from ping,
+  ip, getent, iw; copy as text) + netkeep verify. Every action is `.history` evidence.
+- netkeep gains `wifi_connect · profile_set · profile_up/down/delete · profile_detail · diagnostics`.
+- **Net Map flow regression fixed**: the audit's "never learn a rate from a cached sample" rule froze
+  the comets because the Console rate-limits pollers and most replies arrive flagged cached. Rates
+  now update whenever a sample is genuinely new (byte counts moved; getnettotals by its own
+  `timemillis`), and an identical re-served sample keeps the last rate instead of resetting the clock.
+
 ## 2026-10-26 — Qt shell: one display format (actual ⇄ scientific) · one temperature · link-aware ⇅
 
 - **Σ actual / Σ sci** toolbar switch (`DISPLAY["mode"]`, persisted `display/fmt`): every number the

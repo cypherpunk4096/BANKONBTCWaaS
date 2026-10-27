@@ -2272,37 +2272,45 @@ class NetworkMapTab(QtWidgets.QWidget):
             self.view.fitInView(self.scene.itemsBoundingRect().adjusted(-60, -40, 60, 40), QtCore.Qt.KeepAspectRatio)
     def _settot(self, d, stale):
         if not d: return
-        if stale:                                   # cached copy: never learn a rate from it — mark, keep the last live figure
-            cur = self.speed.text()
-            if "(cached)" not in cur: self.speed.setText(cur + " <span style='color:#8aa0b4'>(cached)</span>")
-            return
         import time
-        # getnettotals.timemillis is the node's own sample clock — the honest divisor for the delta
+        # getnettotals.timemillis is the node's OWN sample clock — the honest divisor for the delta,
+        # cached copy or not. The same sample served twice has the same timemillis → nothing new,
+        # keep the last rate. A cached copy that is NEWER than our previous sample is new information
+        # and the delta over the node's clock is exact. (The Console rate-limits pollers, so most
+        # replies arrive flagged cached — refusing all of them froze the flow display.)
         now = (d.get("timemillis") or 0) / 1000.0 or time.monotonic()
         if self._tot_prev:
             pr, ps, pt = self._tot_prev
-            dt = max(0.001, now - pt)
-            self._tot_rate = (max(0, d.get("totalbytesrecv", 0) - pr) / dt,
-                              max(0, d.get("totalbytessent", 0) - ps) / dt)
-        self._tot_prev = (d.get("totalbytesrecv", 0), d.get("totalbytessent", 0), now)
+            if now > pt + 0.5:
+                dt = now - pt
+                self._tot_rate = (max(0, d.get("totalbytesrecv", 0) - pr) / dt,
+                                  max(0, d.get("totalbytessent", 0) - ps) / dt)
+                self._tot_prev = (d.get("totalbytesrecv", 0), d.get("totalbytessent", 0), now)
+        else:
+            self._tot_prev = (d.get("totalbytesrecv", 0), d.get("totalbytessent", 0), now)
         ri, ro = self._tot_rate
         self.speed.setText(f"<span style='color:#F7931A'>⬇ in {fmt_rate(ri)}</span> · "
-                           f"<span style='color:#16C784'>⬆ out {fmt_rate(ro)}</span>")
+                           f"<span style='color:#16C784'>⬆ out {fmt_rate(ro)}</span>"
+                           + (" <span style='color:#8aa0b4'>(cached)</span>" if stale else ""))
     def _setni(self, ni, stale): self._ni = ni or {}; self._redraw()
     def _setknown(self, nodes): self._known = nodes or []; self._redraw()
     def _setpeers(self, peers, stale):
         import time
         now = time.monotonic()
-        # a cached (stale) sample carries OLD byte counts: learning a delta from it would inflate the
-        # next live rate, so leave self._rates/_prev untouched and let the scene say '· cached'
-        for p in ([] if stale else peers or []):     # per-peer live B/s from deltas between polls
-            a = p.get("addr")
+        # per-peer live B/s from deltas between polls. A sample is NEW information when its byte
+        # counts moved; the same cached sample served again (identical counts) teaches nothing and
+        # must not reset the clock. getpeerinfo has no sample clock, so the wall clock at arrival is
+        # the divisor — a cached-but-newer sample gets a slightly stretched dt, never a frozen map.
+        for p in peers or []:
+            a = p.get("addr"); br, bs = p.get("bytesrecv", 0), p.get("bytessent", 0)
             prev = self._prev.get(a)
-            if prev:
-                dt = max(0.001, now - prev[2])
-                self._rates[a] = (max(0, p.get("bytesrecv", 0) - prev[0]) / dt,
-                                  max(0, p.get("bytessent", 0) - prev[1]) / dt)
-            self._prev[a] = (p.get("bytesrecv", 0), p.get("bytessent", 0), now)
+            if prev is None:
+                self._prev[a] = (br, bs, now); continue
+            if (br, bs) == (prev[0], prev[1]):
+                continue                                              # same sample again — keep last rate
+            dt = max(0.5, now - prev[2])
+            self._rates[a] = (max(0, br - prev[0]) / dt, max(0, bs - prev[1]) / dt)
+            self._prev[a] = (br, bs, now)
         if not stale:
             live = {p.get("addr") for p in peers or []}
             self._rates = {a: r for a, r in self._rates.items() if a in live}
@@ -6541,8 +6549,13 @@ class IceTab(QtWidgets.QWidget):
         rs = QtWidgets.QPushButton("📡 Restore radios"); rs.clicked.connect(lambda: self._rfk("unblock")); rl.addWidget(rs)
         rl.addStretch(1); v.addLayout(rl)
         self.rlabel = QtWidgets.QLabel("radios — …"); self.rlabel.setStyleSheet("font-family:monospace"); v.addWidget(self.rlabel)
+        lrow = QtWidgets.QHBoxLayout()
         launch = QtWidgets.QPushButton("Open full ICE controller (scaling · auto-cool · persistence · radios)")
-        launch.clicked.connect(self._launch); v.addWidget(launch)
+        launch.clicked.connect(self._launch); lrow.addWidget(launch)
+        conn = QtWidgets.QPushButton("🔌 Connections… (set up · reach · diagnose)"); conn.setObjectName("secondary")
+        conn.setToolTip("📶 Wi-Fi scan/connect + saved-profile hygiene · 🌐 inbound reachability as options (IPv4 forward · IPv6 · PCP · "
+                        "Tor onion · I2P · ufw) with one-click enable + onion self-test · ⇶ manual peers · 🩺 diagnostics from ping/ip/getent/iw")
+        conn.clicked.connect(self._connections); lrow.addWidget(conn); v.addLayout(lrow)
         # ---- forensic toolkit ----
         self.netmap_link = None                      # wired by Main → jump-to-Net-Map
         v.addWidget(self._geo_panel())
@@ -7139,6 +7152,16 @@ class IceTab(QtWidgets.QWidget):
         except Exception as e:
             self.rlabel.setText(f"rfkill failed: {e}")
         QtCore.QTimer.singleShot(1200, self.refresh)
+    def _connections(self):
+        try:
+            from ice_connections import ConnectionsDialog
+        except Exception as e:
+            self.rlabel.setText(f"connections dialog unavailable: {e}"); return
+        dlg = getattr(self, "_conn_dlg", None)
+        if dlg is None or not dlg.isVisible():
+            fmt = {"fmt_bytes": fmt_bytes, "fmt_rate": fmt_rate, "fmt_bits": fmt_bits, "fmt_secs": fmt_secs, "fmt_temp": fmt_temp}
+            self._conn_dlg = dlg = ConnectionsDialog(self, spawn_fn=spawn_fn, fmt=fmt)
+        dlg.show(); dlg.raise_(); dlg.activateWindow()
     def _launch(self):
         import shutil as _sh
         if not os.path.exists(self.ICE_APP):
