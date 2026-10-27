@@ -35,6 +35,10 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
   wide outer ellipse, slow peers on an inner one rotated half a spoke, every other node stepped a
   notch outward, inner labels under the node, outer labels outward: addresses and client strings
   have room to read. The legend states the median.
+- **WaaS pairs board exact** (`bankon-waas/pairs.mjs`): asks and the min-relay floor are sat/vB to
+  3 dp (no float×1e5 round, no floor to 1), `lastBlockUsed` is floored vB with the exact
+  `lastBlockWeight` beside it, unknowns are `null`. `bankon-ord` isolation error quotes exact sats
+  and 8-dp BTC.
 - **Net Log**: new `refused` kind (Core dropped an inbound: banned / discouraged / full).
 - **ICE extensions — the template** (`docs/ICE-EXTENSIONS.md`): one Qt-free file in
   `bankon-qt/extensions/` = one panel in the 🧊 ICE tab + a CLI + evidence. Contract and discovery in

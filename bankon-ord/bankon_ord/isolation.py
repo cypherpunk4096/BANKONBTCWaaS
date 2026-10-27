@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Callable, Optional
+from decimal import Decimal
 
 ORDINAL_MARKERS = ("ord", "ordinal", "inscription", "insc", "rune")   # a wallet name must declare intent
 MATERIAL_FUNDS_SATS = 10_000_000        # 0.1 BTC — refuse ordinals ops on a wallet this "hot" (docs' warning)
@@ -43,7 +44,8 @@ def assert_ordinal_wallet(name: str) -> None:
 def assert_not_material_funds(balance_sats: Optional[int]) -> None:
     if balance_sats is not None and balance_sats >= MATERIAL_FUNDS_SATS:
         raise IsolationError(
-            f"this wallet holds {balance_sats/1e8:.4f} BTC (>= {MATERIAL_FUNDS_SATS/1e8} BTC). The ord "
+            f"this wallet holds {balance_sats:,} sat = {Decimal(balance_sats) / 10**8:.8f} BTC "
+            f"(>= {Decimal(MATERIAL_FUNDS_SATS) / 10**8:.8f} BTC). The ord "
             f"docs warn against using ordinals tooling with material funds — move plain BTC to a "
             f"cardinal wallet first.")
 

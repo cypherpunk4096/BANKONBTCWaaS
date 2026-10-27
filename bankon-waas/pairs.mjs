@@ -36,7 +36,7 @@ export async function computePairs() {
   for (const [k, blocks] of [['nextBlock', 1], ['3blk', 3], ['6blk', 6], ['1day', 144]]) {
     try {
       const f = (await rpc('estimatesmartfee', [blocks]))?.feerate;
-      asks[k] = f ? Math.max(1, Math.round(f * 1e5)) : null;
+      asks[k] = f ? Math.round(f * 1e8) / 1000 : null;          // exact sat/vB to 3 dp (Core gives BTC/kvB at 8 dp); no floor to 1
     } catch { asks[k] = null; }
   }
   const fees = BigInt(st.totalfee ?? 0), subsidy = BigInt(st.subsidy ?? 0);
@@ -47,7 +47,7 @@ export async function computePairs() {
     asOfBlock: st.height, asOfHash: tipHash,
     pairs: [
       { pair: 'SAT/vB', name: 'blockspace market',
-        book: { asks, floor_minRelay: Math.max(1, Math.round((mp.mempoolminfee ?? 0) * 1e5)) },
+        book: { asks, floor_minRelay: mp.mempoolminfee != null ? Math.round(mp.mempoolminfee * 1e8) / 1000 : null },   // exact, null when unknown
         lastFill: { block: st.height, feerate_percentiles_p10_p90: st.feerate_percentiles,
                     avg: st.avgfeerate, unit: 'sat/vB' } },
       { pair: '₿TC/BLOCK', name: 'block market — reward per block (exact)',
@@ -64,7 +64,7 @@ export async function computePairs() {
       { pair: '₿TC/DAY', name: 'issuance flow — subsidy × 144 blocks',
         last: satToBtc18(subsidy * 144n), unit: '₿TC' },
       { pair: 'vB/BLOCK', name: 'blockspace supply — consensus ceiling per block',
-        last: 1000000, lastBlockUsed: Math.round((st.total_weight ?? 0) / 4), unit: 'vB' },
+        last: 1000000, lastBlockUsed: st.total_weight != null ? Math.floor(st.total_weight / 4) : null, lastBlockWeight: st.total_weight ?? null, unit: 'vB' },
     ],
   };
 }

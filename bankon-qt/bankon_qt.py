@@ -2635,7 +2635,7 @@ class NetworkMapTab(QtWidgets.QWidget):
                 self._cloud_items.append((e, tx, ln))
             self._layout_cloud()                                      # position immediately — no blank frame
             if not self._user_zoom:
-                self.view.fitInView(QtCore.QRectF(-440, -290, 880, 580), QtCore.Qt.KeepAspectRatio)
+                self.view.fitInView(QtCore.QRectF(-500, -300, 1000, 600), QtCore.Qt.KeepAspectRatio)
             return
         peers = self._peers or []; stale = self._pstale; n = max(1, len(peers)); R = 250
         pyramid = getattr(self, "_layout", "radial") == "pyramid"
@@ -2682,8 +2682,8 @@ class NetworkMapTab(QtWidgets.QWidget):
                     ang = -math.pi / 2 + phase + 2 * math.pi * rank / m
                     k = 1.0 + (0.12 if rank % 2 else 0.0)                 # stagger neighbours
                     pos[idx] = (A * k * math.cos(ang), B * k * math.sin(ang))
-            shell(fast, 310, 205, 0.0)
-            shell(slow, 160, 108, math.pi / max(1, len(slow)))     # half-spoke phase: between outer spokes
+            shell(fast, 340, 222, 0.0)
+            shell(slow, 205, 142, math.pi / max(1, len(slow)))     # half-spoke phase: between outer spokes; clear of the centre text
         # faint outer cloud = every node our addrman knows (the "all nodes" backdrop)
         if self._known:
             step = max(1, len(self._known) // 240)
@@ -2696,7 +2696,7 @@ class NetworkMapTab(QtWidgets.QWidget):
                 else:
                     ang = 2 * math.pi * (i * 0.61803398875 % 1.0)   # golden-angle scatter
                     rr = (i % 7) * 6                                  # beyond the outer shell, same ellipse
-                    cx, cy = (CR + 50 + rr) * math.cos(ang), (CR * 0.66 + rr) * math.sin(ang)
+                    cx, cy = (CR + 90 + rr) * math.cos(ang), (CR * 0.72 + rr) * math.sin(ang)
                 self.scene.addEllipse(cx - 1.3, cy - 1.3, 2.6, 2.6, QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(QtGui.QColor(90, 150, 180, 90)))
         # pyramid tier separators + per-tier legend: each row is a traffic rank band — label it
         for _ti, (ty, idxs) in enumerate(tiers):
