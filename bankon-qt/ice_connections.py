@@ -33,6 +33,7 @@ class ConnectionsDialog(QtWidgets.QDialog):
         self.tabs = QtWidgets.QTabWidget(); lay.addWidget(self.tabs, 1)
         self.tabs.addTab(self._wifi_page(), "📶 Wi-Fi")
         self.tabs.addTab(self._reach_page(), "🌐 Reachability")
+        self.tabs.addTab(self._tor_page(), "🧅 Tor")
         self.tabs.addTab(self._peers_page(), "⇶ Peers")
         self.tabs.addTab(self._diag_page(), "🩺 Diagnostics")
         self.status = QtWidgets.QLabel("every action here is a single task and is recorded in the ICE .history")
@@ -50,7 +51,7 @@ class ConnectionsDialog(QtWidgets.QDialog):
             from services import history_service as H; H.append("ice-connections", **f)
         except Exception: pass
     def _on_tab(self, i):
-        (self._wifi_scan, self._reach_refresh, self._peers_refresh, self._diag_run)[i]() if i < 4 else None
+        (self._wifi_scan, self._reach_refresh, self._tor_refresh, self._peers_refresh, self._diag_run)[i]() if i < 5 else None
     @staticmethod
     def _table(cols):
         t = QtWidgets.QTableWidget(0, len(cols)); t.setHorizontalHeaderLabels(cols); t.verticalHeader().setVisible(False)
@@ -151,7 +152,14 @@ class ConnectionsDialog(QtWidgets.QDialog):
     # ================= 🌐 Reachability =================
     def _reach_page(self):
         w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)
-        self.r_head = QtWidgets.QLabel("probing…"); self.r_head.setStyleSheet("font-weight:700"); v.addWidget(self.r_head)
+        hrow = QtWidgets.QHBoxLayout()
+        self.r_head = QtWidgets.QLabel("probing…"); self.r_head.setStyleSheet("font-weight:700"); self.r_head.setWordWrap(True); hrow.addWidget(self.r_head, 1)
+        self.consumer = QtWidgets.QCheckBox("🔇 consumer mode — take, don't serve")
+        self.consumer.setToolTip("ON: the node stops ACCEPTING inbound — bitcoin.conf listen=0 (Core stops listening after a restart), "
+                                 "ufw deny 8333/tcp now, current inbound peers disconnected now. Outbound (the chain) is untouched. "
+                                 "OFF: listen=1 + ufw allow 8333/tcp. One pkexec prompt.")
+        self.consumer.setStyleSheet(f"color:{WARN};font-weight:700"); self.consumer.clicked.connect(self._consumer_toggle); hrow.addWidget(self.consumer)
+        v.addLayout(hrow)
         self.r_tbl = self._table(["path", "state", "what we know", "action"]); v.addWidget(self.r_tbl, 1)
         row = QtWidgets.QHBoxLayout()
         for label, fn, tip in (("↻ refresh", self._reach_refresh, "re-probe every path"),
@@ -174,6 +182,18 @@ class ConnectionsDialog(QtWidgets.QDialog):
             self._fill(self.r_tbl, [[x["name"], x["state"], x["detail"], x["action"]] for x in p["paths"]],
                        [STATE_COL.get(x["state"]) for x in p["paths"]])
         self._bg(self.R.probe, done)
+        def cdone(cs):
+            self.consumer.blockSignals(True); self.consumer.setChecked(bool(cs.get("on"))); self.consumer.blockSignals(False)
+            self.consumer.setText("🔇 consumer mode ON — not serving" + (" (applied)" if cs.get("applied") else " (restart Core to stop listening)") if cs.get("on") else "🔇 consumer mode — take, don't serve")
+        self._bg(self.R.consumer_state, cdone)
+    def _consumer_toggle(self, on):
+        what = "ON — stop accepting inbound (listen=0, ufw deny 8333, disconnect inbound peers)" if on else "OFF — accept inbound again (listen=1, ufw allow 8333)"
+        if QtWidgets.QMessageBox.question(self, "consumer mode", f"Switch consumer mode {what}?\n\nOutbound and the chain are untouched. One pkexec prompt.") != QtWidgets.QMessageBox.Yes:
+            self.consumer.setChecked(not on); return
+        self._say("consumer mode: working — authorize in the pkexec prompt…", WARN)
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="consumer-mode", on=on, ok=ok); self._reach_refresh()
+        self._bg(lambda: self.R.set_consumer_mode(on), done)
     def _reach_act(self, what):
         label = {"onion": "Tor onion service", "i2p": "I2P", "ufw": "ufw allow 8333/tcp"}[what]
         if what in ("onion", "i2p") and QtWidgets.QMessageBox.question(self, label, f"Enable {label}?\n\nThis installs the package, writes its config, appends to bitcoin.conf and RESTARTS Bitcoin Core (a few minutes offline). One pkexec prompt.") != QtWidgets.QMessageBox.Yes:
@@ -188,6 +208,45 @@ class ConnectionsDialog(QtWidgets.QDialog):
         def done(res):
             ok, msg = res; self._say(("✓ " if ok else "✗ " if ok is False else "… ") + msg, OK if ok else BAD if ok is False else WARN); self._ev(action="onion-selftest", ok=ok, detail=msg[:300])
         self._bg(self.R.onion_selftest, done)
+    # ================= 🧅 Tor =================
+    def _tor_page(self):
+        w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)
+        row = QtWidgets.QHBoxLayout()
+        self.tor_sw = QtWidgets.QCheckBox("🧅 Tor ON"); self.tor_sw.setStyleSheet(f"font-weight:700;color:{OK}")
+        self.tor_sw.setToolTip("ON: systemctl enable --now tor (and, if the onion service is not configured yet, the full enable: ControlPort · bitcoin.conf · Core restart). "
+                               "OFF: systemctl disable --now tor — outbound onion peers drop too; Core's torcontrol simply fails until it is back.")
+        self.tor_sw.clicked.connect(self._tor_toggle); row.addWidget(self.tor_sw)
+        for label, fn, tip in (("↻ diagnostics", self._tor_refresh, "read Tor's control port: bootstrap · liveness · circuits · traffic · onion · peers"),
+                               ("🧪 onion self-test", self._onion_test, "dial our own .onion through Tor's SOCKS"),
+                               ("🧅 enable onion service", lambda: self._reach_act("onion"), "full enable when bitcoin.conf has no listenonion/torcontrol yet")):
+            b = QtWidgets.QPushButton(label); b.setToolTip(tip); b.clicked.connect(fn); row.addWidget(b)
+        row.addStretch(1); v.addLayout(row)
+        self.tor_tbl = self._table(["check", "", "detail"]); v.addWidget(self.tor_tbl, 1)
+        note = QtWidgets.QLabel("Diagnostics come from Tor's own control port (authenticated with bitcoin.conf's torpassword) and from Core (getnetworkinfo / getpeerinfo). "
+                                "Inbound onion peers appear in Core as 127.0.0.1:<port> — Tor's local proxy socket — and are tagged 🧅 on the Net Map.")
+        note.setWordWrap(True); note.setStyleSheet(f"color:{DIM}"); v.addWidget(note)
+        return w
+    def _tor_refresh(self):
+        self._say("reading Tor's control port…")
+        def done(rows):
+            self._fill(self.tor_tbl, [[k, "✓" if ok else "✗" if ok is False else "·", d] for k, ok, d in rows], [OK if ok else BAD if ok is False else DIM for _k, ok, _d in rows])
+            svc = next((d for k, _ok, d in rows if k == "tor service"), ""); on = "active" in svc
+            self.tor_sw.blockSignals(True); self.tor_sw.setChecked(on); self.tor_sw.blockSignals(False)
+            self.tor_sw.setText("🧅 Tor ON" if on else "🧅 Tor OFF"); self.tor_sw.setStyleSheet(f"font-weight:700;color:{OK if on else DIM}")
+            bad = [k for k, ok, _d in rows if ok is False]; self._say(("✗ Tor: " + ", ".join(bad)) if bad else "✓ Tor healthy", BAD if bad else OK)
+        self._bg(self.R.tor_diagnostics, done)
+    def _tor_toggle(self, on):
+        if not on and QtWidgets.QMessageBox.question(self, "Tor OFF", "Stop Tor? Outbound onion peers drop and the onion service goes dark until Tor is back.") != QtWidgets.QMessageBox.Yes:
+            self.tor_sw.setChecked(True); return
+        self._say(f"Tor {'starting' if on else 'stopping'} — authorize in the pkexec prompt…", WARN)
+        def work():
+            st = self.R.tor_state()
+            if on and not (st["conf_listenonion"] and st["conf_torcontrol"]):
+                return self.R.enable_onion()
+            return self.R.tor_set(on)
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="tor-toggle", on=on, ok=ok, detail=msg[:200]); QtCore.QTimer.singleShot(2500, self._tor_refresh)
+        self._bg(work, done)
     # ================= ⇶ Peers =================
     def _peers_page(self):
         w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)

@@ -22,6 +22,15 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
   table with one button per actionable path · ⇶ manual peers (addnode add / onetry / remove) ·
   🩺 Diagnostics (link · gateway · route · internet · DNS · MTU · PHY · errors · drops 24 h from ping,
   ip, getent, iw; copy as text) + netkeep verify. Every action is `.history` evidence.
+- **🔇 Consumer mode** toggle (Reachability page + `reach` panel): take, don't serve — `listen=0`,
+  `ufw deny 8333/tcp`, inbound peers disconnected; OFF restores listen + allow. Honest about what is
+  applied now vs after a Core restart.
+- **🧅 Tor page**: Tor ON/OFF and diagnostics from Tor's control port (bootstrap, liveness,
+  circuits, traffic, version, onion address, onion peers in/out, bitcoin.conf lines, log tail) +
+  onion self-test. Net Map tags onion/i2p peers (Core shows inbound onion peers as 127.0.0.1:port).
+- **First inbound peer arrived 2026-10-27 14:43 over Tor** (`127.0.0.1:53994 onion inbound v2`),
+  verified on Overview (19 · 18 out · 1 in), Net Log (inbound row, onion) and Net Map (orange ring).
+  `debug=net` persisted in bitcoin.conf so the Console's log parser survives restarts.
 - netkeep gains `wifi_connect · profile_set · profile_up/down/delete · profile_detail · diagnostics`.
 - **Net Map flow regression fixed**: the audit's "never learn a rate from a cached sample" rule froze
   the comets because the Console rate-limits pollers and most replies arrive flagged cached. Rates

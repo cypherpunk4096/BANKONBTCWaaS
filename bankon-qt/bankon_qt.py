@@ -2767,7 +2767,11 @@ class NetworkMapTab(QtWidgets.QWidget):
             else: pen = QtGui.QPen(QtGui.QColor("#14405c"), 1)
             self.scene.addEllipse(x - r, y - r, 2 * r, 2 * r, pen, QtGui.QBrush(col))
             self._hits.append((x, y, r, p)); self._links.append((x, y, pin, pout, link_quality(p)))
-            lbl = self.scene.addText(p.get('addr', '')[:24] + "\n" + p.get('subver', '').replace('/', ''))
+            # Core reports an inbound onion/i2p peer as the local proxy socket (127.0.0.1:port) — say which
+            # privacy network it really came over, so the label never reads as "a local process"
+            _net = p.get('network') or ''
+            _tag = {"onion": "🧅 onion ", "i2p": "🌀 i2p ", "cjdns": "cjdns "}.get(_net, "")
+            lbl = self.scene.addText(_tag + p.get('addr', '')[:24] + "\n" + p.get('subver', '').replace('/', ''))
             lbl.setDefaultTextColor(QtGui.QColor("#FFD37A") if selected else QtGui.QColor("#d6e3ef")); lbl.setScale(0.75)
             if pyramid:
                 lbl.setPos(x - lbl.boundingRect().width() * 0.75 / 2, y + r + 2)

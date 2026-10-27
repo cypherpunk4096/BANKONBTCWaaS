@@ -126,6 +126,20 @@ Outbound connections carry the chain; **inbound** makes the node a participant o
 Tor's SOCKS; a connect proves the hidden service answers. Enabled and proven on this host 2026-10-27
 (`rx6aafds…pid.onion:8333`, `networks.onion.reachable = true`).
 
+**🔇 Consumer mode** (Reachability page, and the `reach` panel): ON = the node takes but does not
+serve — `listen=0` in bitcoin.conf (Core stops listening after a restart), `ufw deny 8333/tcp` now,
+current inbound peers disconnected now; outbound and the chain are untouched. OFF restores
+`listen=1` + `ufw allow 8333/tcp`. The switch says whether the mode is applied or still waits on a
+Core restart.
+
+**🧅 Tor page**: Tor ON/OFF (`systemctl enable/disable --now tor`; ON runs the full onion enable when
+bitcoin.conf has no `listenonion`/`torcontrol` yet) and **Tor diagnostics** read from Tor's own
+control port, authenticated with bitcoin.conf's `torpassword`: service · ports · bootstrap % ·
+network liveness · circuits built / OR connections · traffic read/written · tor version · onion
+address + Core's `reachable:onion` · onion peers in/out · the bitcoin.conf Tor lines · the last tor
+log lines; plus the onion self-test. Inbound onion peers appear in Core as `127.0.0.1:<port>` (Tor's
+local proxy socket) and are tagged 🧅 on the Net Map.
+
 The dialog's other pages: **📶 Wi-Fi** (scan with BSSID/channel/signal/security, connect — passphrase
 never logged, saved profiles with autoconnect · priority · retries ∞ · power-save off · **BSSID pin**
 as evil-twin defence · forget), **⇶ Peers** (`addnode` add / onetry / remove with connected state),
