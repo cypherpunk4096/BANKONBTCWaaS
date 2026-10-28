@@ -20,6 +20,9 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
   The I2P row's truth is now a `.b32.i2p` local address (Core's `reachable:i2p` is config, not a
   live SAM session). `docs/tor.md` and `docs/I2P.md` explain both networks with Core source links.
 - **⇄ Clearnet self-test** generalised (`_outside_dial`) and reused by the tunnel proof.
+- **I2P install step** everywhere it belongs: `enable_i2p` adds `ppa:purplei2p/i2pd` on apt systems
+  before installing i2pd; bankonOS installer gains the `reach` component (tor + i2pd); the ICE
+  installer gains `--reach`; `docs/I2P.md` §6 lists all three.
 
 ## 2026-10-27 — 🔌 ICE Connections: reachability as options · Tor onion enabled · Wi-Fi setup · diagnostics
 

@@ -69,3 +69,8 @@ ceremony, policy engine) on Alpine, OpenBSD, and Debian — only the provisionin
 
 Related: [`../bankon-vault`](../bankon-vault/README.md) (keys), [ICE](https://github.com/Professor-Codephreak/ice)
 (perimeter), [`../docs/origins.md`](../docs/origins.md) (lineage).
+
+
+### reach component
+
+`ONLY=reach ./install.sh` installs tor and i2pd (Debian/Ubuntu: i2pd from `ppa:purplei2p/i2pd` because the distro build segfaults) for inbound reachability without router admin. Then enable them from ICE → 🔌 Connections. See `docs/tor.md`, `docs/I2P.md`, `docs/reversetunnel.md`.

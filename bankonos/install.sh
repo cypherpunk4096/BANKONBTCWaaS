@@ -192,6 +192,26 @@ component_ai() {
   say "  fetched official ollama installer to /tmp/ollama.install — review, then: sh /tmp/ollama.install"
 }
 
+component_reach() {
+  say "reach — inbound without router admin: tor (onion service) + i2pd (I2P SAM) — docs/tor.md · docs/I2P.md"
+  case "$OS" in
+    alpine)  pkg_install tor i2pd || warn "i2pd is in apk community — enable the community repo" ;;
+    openbsd) pkg_install tor i2pd || true ;;
+    debian)
+      pkg_install tor || true
+      # Ubuntu/Mint's packaged i2pd 2.39.0 segfaults at start (SIGSEGV, 2026-10-28); the project's PPA carries the current release.
+      if have add-apt-repository || pkg_install software-properties-common; then
+        run "$SUDO add-apt-repository -y ppa:purplei2p/i2pd" || warn "could not add ppa:purplei2p/i2pd — Debian proper: use repo.i2pd.xyz (see docs/I2P.md §6)"
+        pkg_update || warn "apt-get update reported errors (usually unrelated stale repos) — continuing with the lists it did fetch"
+      fi
+      pkg_install i2pd || warn "i2pd not installed — see docs/I2P.md §6"
+      ;;
+  esac
+  run "$SUDO systemctl enable --now tor" 2>/dev/null || true
+  run "$SUDO systemctl enable --now i2pd" 2>/dev/null || true
+  say "  then in BANKON Qt: ICE → 🔌 Connections → Reachability → enable Tor onion / enable I2P (writes bitcoin.conf, restarts Core)"
+}
+
 component_harden() {
   say "harden — sovereign posture (firewall + no swap-to-disk for key ops)"
   case "$OS" in
@@ -203,7 +223,7 @@ component_harden() {
 }
 
 # ── run selected components ────────────────────────────────────────────────────
-ALL="base dev bitcoin bankon vault ai harden"
+ALL="base dev bitcoin bankon vault ai reach harden"
 SEL="${ONLY:-${COMPONENTS:-}}"
 if [ -z "$SEL" ]; then
   if [ "$YES" = 1 ]; then SEL="base bitcoin bankon harden"       # sane default set
