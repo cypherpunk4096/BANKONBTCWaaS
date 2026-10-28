@@ -165,6 +165,7 @@ class ConnectionsDialog(QtWidgets.QDialog):
         for label, fn, tip in (("↻ refresh", self._reach_refresh, "re-probe every path"),
                                ("🧅 enable Tor onion", lambda: self._reach_act("onion"), "install tor · ControlPort (hashed password) · bitcoin.conf listenonion/torcontrol/onion · restart Core — one pkexec prompt"),
                                ("🧪 onion self-test", self._onion_test, "dial our own .onion through Tor's SOCKS — proves inbound over Tor without outside help"),
+                               ("⇄ clearnet self-test", self._clearnet_test, "dial our own public IPv4 (and IPv6) :8333 from a Tor exit — proves the router forward / pinhole from OUTSIDE; Core logs a short inbound from the exit"),
                                ("🌀 enable I2P", lambda: self._reach_act("i2p"), "install i2pd with the SAM bridge · bitcoin.conf i2psam · restart Core"),
                                ("🛡 ufw allow 8333", lambda: self._reach_act("ufw"), "ufw allow 8333/tcp (v4+v6)")):
             b = QtWidgets.QPushButton(label); b.setToolTip(tip); b.clicked.connect(fn); row.addWidget(b)
@@ -177,8 +178,11 @@ class ConnectionsDialog(QtWidgets.QDialog):
         self.r_head.setText("probing every path…")
         def done(p):
             nets = " · ".join(f"{k} {'✓' if v else '✗'}" for k, v in (p.get("networks") or {}).items())
-            self.r_head.setText(f"inbound {p['inbound'] if p['inbound'] is not None else '—'} · outbound {p['outbound'] if p['outbound'] is not None else '—'} · "
-                                f"reachable nets: {nets or '—'} · advertised: {', '.join(p['local'][:2]) or '—'}")
+            bn = p.get("inbound_by_net"); pub = p.get("public") or {}
+            by = (" (" + " · ".join(f"{k} {v}" for k, v in bn.items()) + ")") if bn else ""
+            seen = " · ".join(f"{fam} {a}" for fam, pa in pub.items() if pa for a, _n in [pa])
+            self.r_head.setText(f"inbound {p['inbound'] if p['inbound'] is not None else '—'}{by} · outbound {p['outbound'] if p['outbound'] is not None else '—'} · "
+                                f"reachable nets: {nets or '—'} · seen from outside as: {seen or '—'} · advertised: {', '.join(p['local'][:2]) or '—'}")
             self._fill(self.r_tbl, [[x["name"], x["state"], x["detail"], x["action"]] for x in p["paths"]],
                        [STATE_COL.get(x["state"]) for x in p["paths"]])
         self._bg(self.R.probe, done)
@@ -208,6 +212,18 @@ class ConnectionsDialog(QtWidgets.QDialog):
         def done(res):
             ok, msg = res; self._say(("✓ " if ok else "✗ " if ok is False else "… ") + msg, OK if ok else BAD if ok is False else WARN); self._ev(action="onion-selftest", ok=ok, detail=msg[:300])
         self._bg(self.R.onion_selftest, done)
+    def _clearnet_test(self):
+        self._say("dialling our own public address from a Tor exit (IPv4 then IPv6, up to 25 s each)…", WARN)
+        def run():
+            return [(fam,) + tuple(self.R.clearnet_selftest(fam)) for fam in ("ipv4", "ipv6")]
+        def done(res):
+            parts = []
+            for fam, ok, msg in res:
+                parts.append(f"{fam}: {'✓' if ok else '✗' if ok is False else '…'} {msg}")
+                self._ev(action="clearnet-selftest", family=fam, ok=ok, detail=msg[:300])
+            worst = BAD if any(ok is False for _f, ok, _m in res) else OK if any(ok for _f, ok, _m in res) else WARN
+            self._say("  ·  ".join(parts), worst); self._reach_refresh()
+        self._bg(run, done)
     # ================= 🧅 Tor =================
     def _tor_page(self):
         w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)

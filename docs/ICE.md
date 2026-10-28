@@ -113,8 +113,8 @@ Outbound connections carry the chain; **inbound** makes the node a participant o
 
 | path | the host can… | state source |
 |---|---|---|
-| IPv4 router forward → :8333 | only verify (inbound count) — set in the router UI | `getnetworkinfo.connections_in` |
-| IPv6 firewall pinhole | only verify — router UI | global IPv6 + `localaddresses` |
+| IPv4 router forward → :8333 | only verify — set in the router UI; **⇄ clearnet self-test** proves it from outside | inbound peers **on ipv4** (`getpeerinfo`, an onion inbound does not count) + our public address as peers report it (`addrlocal`) |
+| IPv6 firewall pinhole | only verify — router UI; ⇄ clearnet self-test | global IPv6 + `localaddresses` + inbound peers on ipv6 |
 | PCP / NAT-PMP (`-natpmp`, Core default) | observe Core's attempts | `debug.log` `pcp:` lines + a NAT-PMP probe of the gateway |
 | UPnP | say so (Core ≥ v29 has no UPnP client) | SSDP probe |
 | **Tor onion service** | **enable** — one pkexec: tor · ControlPort with a hashed password · `listenonion=1` `torcontrol=127.0.0.1:9051` `torpassword` `onion=127.0.0.1:9050` · Core restart | tor unit · :9050/:9051 · `localaddresses` `.onion` · `networks.onion.reachable` |
@@ -125,6 +125,16 @@ Outbound connections carry the chain; **inbound** makes the node a participant o
 **Onion self-test** — the one inbound test that needs no outside help: dial our own `.onion` through
 Tor's SOCKS; a connect proves the hidden service answers. Enabled and proven on this host 2026-10-27
 (`rx6aafds…pid.onion:8333`, `networks.onion.reachable = true`).
+
+**⇄ Clearnet self-test** — the router forward / IPv6 pinhole proven *from outside* with no third-party
+service: dial our own public address `:8333` (the `addrlocal` our outbound peers report, with how many
+agree) through a **Tor exit**. A SOCKS success means the connection reached Core's listener (Core logs
+a short inbound from the exit's IP). On failure a **control dial** to one of our own outbound peers
+through the same exit path decides the verdict: control connects + ours times out ⇒ the router drops
+it (conclusive ✗); control fails ⇒ inconclusive (that exit cannot do the family; retry picks another).
+Result on this host 2026-10-27 evening: IPv4 `24.66.188.14:8333` silently dropped (control reached a
+peer in 0.5 s) and IPv6 dropped (control 0.7 s) — the Rogers forward is still pending; onion inbound
+works. Every run is `.history` evidence (`clearnet-selftest`, per family).
 
 **🔇 Consumer mode** (Reachability page, and the `reach` panel): ON = the node takes but does not
 serve — `listen=0` in bitcoin.conf (Core stops listening after a restart), `ufw deny 8333/tcp` now,

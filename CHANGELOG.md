@@ -25,6 +25,11 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **🔇 Consumer mode** toggle (Reachability page + `reach` panel): take, don't serve — `listen=0`,
   `ufw deny 8333/tcp`, inbound peers disconnected; OFF restores listen + allow. Honest about what is
   applied now vs after a Core restart.
+- **⇄ Clearnet self-test** (Reachability page + `reach` panel): dial our own public IPv4/IPv6 `:8333`
+  from a Tor exit, with a control dial to one of our outbound peers through the same path so a
+  timeout is a conclusive router verdict, not a hedge. The IPv4-forward row now counts inbound
+  peers **per network** (an onion inbound no longer shows the forward as "working") and names our
+  public address as peers report it (`addrlocal`). First run: IPv4 and IPv6 dropped, onion works.
 - **🧅 Tor page**: Tor ON/OFF and diagnostics from Tor's control port (bootstrap, liveness,
   circuits, traffic, version, onion address, onion peers in/out, bitcoin.conf lines, log tail) +
   onion self-test. Net Map tags onion/i2p peers (Core shows inbound onion peers as 127.0.0.1:port).
