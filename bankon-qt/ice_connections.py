@@ -34,6 +34,7 @@ class ConnectionsDialog(QtWidgets.QDialog):
         self.tabs.addTab(self._wifi_page(), "📶 Wi-Fi")
         self.tabs.addTab(self._reach_page(), "🌐 Reachability")
         self.tabs.addTab(self._tor_page(), "🧅 Tor")
+        self.tabs.addTab(self._tunnel_page(), "🚇 Tunnel")
         self.tabs.addTab(self._peers_page(), "⇶ Peers")
         self.tabs.addTab(self._diag_page(), "🩺 Diagnostics")
         self.status = QtWidgets.QLabel("every action here is a single task and is recorded in the ICE .history")
@@ -51,7 +52,7 @@ class ConnectionsDialog(QtWidgets.QDialog):
             from services import history_service as H; H.append("ice-connections", **f)
         except Exception: pass
     def _on_tab(self, i):
-        (self._wifi_scan, self._reach_refresh, self._tor_refresh, self._peers_refresh, self._diag_run)[i]() if i < 5 else None
+        (self._wifi_scan, self._reach_refresh, self._tor_refresh, self._tunnel_refresh, self._peers_refresh, self._diag_run)[i]() if i < 6 else None
     @staticmethod
     def _table(cols):
         t = QtWidgets.QTableWidget(0, len(cols)); t.setHorizontalHeaderLabels(cols); t.verticalHeader().setVisible(False)
@@ -234,7 +235,10 @@ class ConnectionsDialog(QtWidgets.QDialog):
         self.tor_sw.clicked.connect(self._tor_toggle); row.addWidget(self.tor_sw)
         for label, fn, tip in (("↻ diagnostics", self._tor_refresh, "read Tor's control port: bootstrap · liveness · circuits · traffic · onion · peers"),
                                ("🧪 onion self-test", self._onion_test, "dial our own .onion through Tor's SOCKS"),
-                               ("🧅 enable onion service", lambda: self._reach_act("onion"), "full enable when bitcoin.conf has no listenonion/torcontrol yet")):
+                               ("🧅 enable onion service", lambda: self._reach_act("onion"), "full enable when bitcoin.conf has no listenonion/torcontrol yet"),
+                               ("📡 publish service onion", self._svc_onion, "publish the WaaS API :8088 (and optionally the Console :8090) as a v3 hidden service — clients reach it with no router; refused while the API has no BANKON_API_TOKEN"),
+                               ("🧪 service self-test", self._svc_test, "dial every published service port through tor"),
+                               ("🗑 remove service onion", self._svc_remove, "delete the torrc block, keys and address")):
             b = QtWidgets.QPushButton(label); b.setToolTip(tip); b.clicked.connect(fn); row.addWidget(b)
         row.addStretch(1); v.addLayout(row)
         self.tor_tbl = self._table(["check", "", "detail"]); v.addWidget(self.tor_tbl, 1)
@@ -263,6 +267,103 @@ class ConnectionsDialog(QtWidgets.QDialog):
         def done(res):
             ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="tor-toggle", on=on, ok=ok, detail=msg[:200]); QtCore.QTimer.singleShot(2500, self._tor_refresh)
         self._bg(work, done)
+    def _svc_onion(self):
+        box = QtWidgets.QMessageBox(self); box.setWindowTitle("service onion"); box.setIcon(QtWidgets.QMessageBox.Question)
+        box.setText("Publish BANKON services as a Tor hidden service?\n\nWaaS API :8088 is always included. Clients then use http://<addr>.onion:8088.\nOne pkexec prompt (torrc block + tor reload).")
+        cb = QtWidgets.QCheckBox("also the Console :8090 (read-only node diagnostics)"); box.setCheckBox(cb)
+        box.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel)
+        if box.exec() != QtWidgets.QMessageBox.Yes:
+            return
+        services = ("waas", "console") if cb.isChecked() else ("waas",)
+        self._say("publishing service onion — authorize in the pkexec prompt…", WARN)
+        def done(res):
+            ok, msg = res
+            if not ok and msg.startswith("refused"):
+                if QtWidgets.QMessageBox.warning(self, "WaaS API is open", msg + "\n\nPublish anyway? Anyone who learns the address can call the API.",
+                                                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No) == QtWidgets.QMessageBox.Yes:
+                    self._bg(lambda: self.R.service_onion_enable(services, force=True), done); return
+            self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="service-onion", services=list(services), ok=ok, detail=msg[:300]); self._tor_refresh()
+        self._bg(lambda: self.R.service_onion_enable(services), done)
+    def _svc_test(self):
+        self._say("dialling the service onion through tor…", WARN)
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ " if ok is False else "… ") + msg, OK if ok else BAD if ok is False else WARN); self._ev(action="service-onion-selftest", ok=ok, detail=msg[:300])
+        self._bg(self.R.service_onion_selftest, done)
+    def _svc_remove(self):
+        if QtWidgets.QMessageBox.question(self, "remove service onion", "Delete the service onion (torrc block, keys, address)? Clients using it lose access.") != QtWidgets.QMessageBox.Yes:
+            return
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="service-onion-remove", ok=ok); self._tor_refresh()
+        self._bg(self.R.service_onion_remove, done)
+    # ================= 🚇 Tunnel =================
+    def _tunnel_page(self):
+        w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)
+        self.tn_head = QtWidgets.QLabel("—"); self.tn_head.setStyleSheet("font-weight:700"); self.tn_head.setWordWrap(True); v.addWidget(self.tn_head)
+        form = QtWidgets.QGridLayout()
+        self.tn_ep = QtWidgets.QLineEdit(); self.tn_ep.setPlaceholderText("user@vps.example — an account you hold an ssh KEY for")
+        self.tn_sshp = QtWidgets.QSpinBox(); self.tn_sshp.setRange(1, 65535); self.tn_sshp.setValue(22)
+        self.tn_rp = QtWidgets.QSpinBox(); self.tn_rp.setRange(1, 65535); self.tn_rp.setValue(8333)
+        self.tn_key = QtWidgets.QLineEdit(); self.tn_key.setPlaceholderText("~/.ssh/id_ed25519 (blank = ssh default keys)")
+        self.tn_adv = QtWidgets.QCheckBox("advertise — write externalip=<endpoint ip>:<port> so Core announces it (restart Core after)"); self.tn_adv.setChecked(True)
+        for r, (lab, wd) in enumerate((("endpoint", self.tn_ep), ("ssh port", self.tn_sshp), ("public port on the endpoint", self.tn_rp), ("identity file", self.tn_key))):
+            form.addWidget(QtWidgets.QLabel(lab), r, 0); form.addWidget(wd, r, 1)
+        form.addWidget(self.tn_adv, 4, 0, 1, 2); v.addLayout(form)
+        row = QtWidgets.QHBoxLayout()
+        for label, fn, tip in (("▶ install & start", self._tunnel_setup, "write + enable the systemd USER unit bankon-ice-tunnel.service (ssh -R, Restart=always); no pkexec"),
+                               ("🧪 prove from outside", self._tunnel_prove, "a Tor exit dials <endpoint ip>:<port>; a control dial to our own peer decides what a failure means"),
+                               ("↻ status", self._tunnel_refresh, "unit state · externalip · inbound via tunnel · last log lines"),
+                               ("🔁 restart Core", self._tunnel_core, "so Core advertises (or stops advertising) the endpoint"),
+                               ("■ remove", self._tunnel_remove, "stop + disable + delete the unit; comment out externalip")):
+            b = QtWidgets.QPushButton(label); b.setToolTip(tip); b.clicked.connect(fn); row.addWidget(b)
+        row.addStretch(1); v.addLayout(row)
+        self.tn_tbl = self._table(["check", "", "detail"]); v.addWidget(self.tn_tbl, 1)
+        note = QtWidgets.QLabel("The endpoint needs: your public key in authorized_keys, and in sshd_config  GatewayPorts clientspecified  (else the port binds on its loopback only), "
+                                "plus its firewall open on the public port. Inbound peers then arrive from 127.0.0.1 (the tunnel's local end) — one netgroup to Core. docs/reversetunnel.md")
+        note.setWordWrap(True); note.setStyleSheet(f"color:{DIM}"); v.addWidget(note)
+        return w
+    def _tunnel_refresh(self):
+        def done(st):
+            cfg = st
+            if cfg.get("configured"):
+                self.tn_ep.setText(cfg.get("endpoint") or ""); self.tn_rp.setValue(int(cfg.get("remote_port") or 8333))
+            unit = st.get("unit")
+            self.tn_head.setText(("configured → %s:%s · unit %s" % (st.get("endpoint"), st.get("remote_port"), unit or "missing")) if st.get("configured") else "no tunnel configured")
+            self.tn_head.setStyleSheet(f"font-weight:700;color:{OK if unit == 'active' else WARN if unit == 'activating' else BAD if unit else DIM}")
+            rows = [("ssh client", st.get("ssh"), "openssh-client present" if st.get("ssh") else "install openssh-client"),
+                    ("unit", unit == "active" if unit else None, f"bankon-ice-tunnel.service {unit or 'not installed'}"),
+                    ("endpoint", bool(st.get("endpoint_ip")) if st.get("configured") else None, f"{st.get('endpoint') or '—'} → ip {st.get('endpoint_ip') or '—'} · public port {st.get('remote_port') or '—'}"),
+                    ("externalip (Core advertises)", bool(st.get("externalip")) if st.get("configured") else None, str(st.get("externalip") or "— (not advertised)")),
+                    ("inbound via tunnel", ((st.get("inbound_via") or 0) > 0 if st.get("inbound_via") is not None else None) if st.get("configured") else None, f"{st.get('inbound_via') if st.get('inbound_via') is not None else '—'} peers from 127.0.0.1 not via the onion listener"),
+                    ("unit log", None, st.get("log") or "—")]
+            self._fill(self.tn_tbl, [[k, "✓" if ok else "✗" if ok is False else "·", d] for k, ok, d in rows], [OK if ok else BAD if ok is False else DIM for _k, ok, _d in rows])
+        self._bg(self.R.tunnel_state, done)
+    def _tunnel_setup(self):
+        ep = self.tn_ep.text().strip()
+        if "@" not in ep:
+            self._say("endpoint must be user@host", BAD); return
+        self._say("writing the unit and starting ssh…", WARN)
+        args = (ep, self.tn_rp.value(), self.tn_sshp.value(), self.tn_key.text(), self.tn_adv.isChecked())
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="tunnel-setup", endpoint=ep, port=self.tn_rp.value(), ok=ok, detail=msg[:300]); self._tunnel_refresh()
+        self._bg(lambda: self.R.tunnel_setup(*args), done)
+    def _tunnel_prove(self):
+        self._say("a Tor exit is dialling the endpoint (up to 25 s, plus a control dial)…", WARN)
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ " if ok is False else "… ") + msg, OK if ok else BAD if ok is False else WARN); self._ev(action="tunnel-selftest", ok=ok, detail=msg[:300]); self._tunnel_refresh()
+        self._bg(self.R.tunnel_selftest, done)
+    def _tunnel_core(self):
+        if QtWidgets.QMessageBox.question(self, "restart Core", "Restart Bitcoin Core now (a few minutes offline) so it advertises the endpoint?") != QtWidgets.QMessageBox.Yes:
+            return
+        self._say("restarting Core…", WARN)
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="core-restart", why="tunnel-advertise", ok=ok)
+        self._bg(self.R.restart_core, done)
+    def _tunnel_remove(self):
+        if QtWidgets.QMessageBox.question(self, "remove tunnel", "Stop and remove the tunnel unit and stop advertising the endpoint?") != QtWidgets.QMessageBox.Yes:
+            return
+        def done(res):
+            ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="tunnel-remove", ok=ok, detail=msg[:200]); self._tunnel_refresh()
+        self._bg(self.R.tunnel_remove, done)
     # ================= ⇶ Peers =================
     def _peers_page(self):
         w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)

@@ -118,9 +118,10 @@ Outbound connections carry the chain; **inbound** makes the node a participant o
 | PCP / NAT-PMP (`-natpmp`, Core default) | observe Core's attempts | `debug.log` `pcp:` lines + a NAT-PMP probe of the gateway |
 | UPnP | say so (Core ≥ v29 has no UPnP client) | SSDP probe |
 | **Tor onion service** | **enable** — one pkexec: tor · ControlPort with a hashed password · `listenonion=1` `torcontrol=127.0.0.1:9051` `torpassword` `onion=127.0.0.1:9050` · Core restart | tor unit · :9050/:9051 · `localaddresses` `.onion` · `networks.onion.reachable` |
-| I2P | **enable** — i2pd + SAM bridge · `i2psam=127.0.0.1:7656` · Core restart | i2pd unit · conf |
+| I2P | **enable** — i2pd + SAM bridge · `i2psam=127.0.0.1:7656` · Core restart — `docs/I2P.md` | i2pd unit · SAM :7656 · a `.b32.i2p` in `localaddresses` (Core's `reachable:i2p` is config, not a live session) |
 | ufw 8333/tcp | **enable** — `ufw allow 8333/tcp` | rules file / `ufw status` |
-| rented endpoint (VPS/VPN port) | documented only | — |
+| **rented endpoint — reverse SSH tunnel** | **🚇 Tunnel page**: endpoint · port · key → systemd user unit `bankon-ice-tunnel.service` (Restart=always), `externalip` written; 🧪 prove from outside; remove — `docs/reversetunnel.md` | unit state · journal · inbound peers from loopback not via the onion listener |
+| **WaaS service onion** | **🧅 Tor page → publish service onion**: the WaaS API :8088 (+ optional Console :8090) as a v3 hidden service so clients reach the SERVICE with no router; refused while `BANKON_API_TOKEN` is unset unless forced — `docs/tor.md` §6 | `~/.bankon/ice-service-onion.json` · tor unit · local ports listening · service self-test |
 
 **Onion self-test** — the one inbound test that needs no outside help: dial our own `.onion` through
 Tor's SOCKS; a connect proves the hidden service answers. Enabled and proven on this host 2026-10-27
@@ -155,7 +156,12 @@ never logged, saved profiles with autoconnect · priority · retries ∞ · powe
 as evil-twin defence · forget), **⇶ Peers** (`addnode` add / onetry / remove with connected state),
 **🩺 Diagnostics** (link · gateway · route · internet · DNS · MTU · PHY · errors · drops 24 h — all from
 `ping`, `ip`, `getent`, `iw`; copy as text) plus netkeep's verify. Every action is `.history`
-evidence (`ice-connections`). The `reach` extension shows the same truth as a panel.
+evidence (`ice-connections`). The `reach` extension shows the same truth as a panel; the `tunnel`
+extension (`extensions/tunnel.py`) is the reverse tunnel as a panel and CLI (`--status`, `--do`).
+
+**No router admin?** Tor onion and I2P need nothing but the laptop; the reverse tunnel needs an
+account on any public host; the service onion gives WaaS clients a door. Deep dives: `docs/tor.md`,
+`docs/I2P.md`, `docs/reversetunnel.md`.
 
 ### C. Firewall (ufw) — the software wall
 ICE is Intrusion Countermeasure Electronics; it controls the **firewall** directly. The Network-wall

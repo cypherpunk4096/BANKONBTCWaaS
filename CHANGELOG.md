@@ -4,6 +4,23 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 **bankon-vault** (`bankon_vault.core.VAULT_VERSION`), **bankon-ord** (`bankon_ord.__version__`),
 **bankonOS installer** (`bankonos/install.sh`).
 
+## 2026-10-28 — inbound without router admin: 🚇 reverse tunnel as a service · WaaS service onion · I2P
+
+- **🚇 Tunnel page + `extensions/tunnel.py`** (`ice_reach.tunnel_setup/state/selftest/remove`): a
+  reverse SSH tunnel to any host you hold a key for, kept by the systemd user unit
+  `bankon-ice-tunnel.service` (`ssh -NT -R 0.0.0.0:<port>:127.0.0.1:8333`, ExitOnForwardFailure,
+  keepalives, Restart=always), `externalip` written so Core advertises the endpoint, **🧪 prove from
+  outside** (a Tor exit dials the endpoint; a control dial to our own peer decides what a failure
+  means). `docs/reversetunnel.md`.
+- **WaaS service onion** (🧅 Tor page): publish the WaaS API :8088 (+ optional Console :8090) as a
+  v3 hidden service so clients reach the service with no router; refused while the API has no
+  `BANKON_API_TOKEN` unless forced; service self-test dials every published port through tor.
+- **I2P**: enabled on this host (`i2psam` in bitcoin.conf, Core restarted); the Ubuntu `i2pd 2.39.0`
+  package segfaults at start, so the row says so and points at the project PPA (`docs/I2P.md` §6).
+  The I2P row's truth is now a `.b32.i2p` local address (Core's `reachable:i2p` is config, not a
+  live SAM session). `docs/tor.md` and `docs/I2P.md` explain both networks with Core source links.
+- **⇄ Clearnet self-test** generalised (`_outside_dial`) and reused by the tunnel proof.
+
 ## 2026-10-27 — 🔌 ICE Connections: reachability as options · Tor onion enabled · Wi-Fi setup · diagnostics
 
 - **Inbound reachability** (`services/ice_reach.py`, `extensions/reach.py`): every path probed

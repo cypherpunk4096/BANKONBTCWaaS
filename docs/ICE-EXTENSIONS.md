@@ -75,3 +75,10 @@ extension is ICE's honest view of it — not a driver:
 is how `ice_netkeep`, `ice_lan`, `ice_tools`, `price_service` and `geoip_service` are built. The
 Console (`bankon-console/server.mjs`) follows the same rule per endpoint: one route, one truth,
 cached-vs-live stated. New work starts from the template, not from the monolith.
+
+
+### Shipped examples
+
+- `extensions/reach.py` — inbound reachability (every path), consumer mode, Tor diagnostics, self-tests.
+- `extensions/tunnel.py` — the reverse SSH tunnel as a service: unit state, prove from outside, restart, remove (`docs/reversetunnel.md`).
+- `extensions/financialmind.py`, `extensions/dns.py` — integration and DNS guard examples.
