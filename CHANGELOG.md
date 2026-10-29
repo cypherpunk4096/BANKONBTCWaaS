@@ -15,8 +15,9 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **WaaS service onion** (🧅 Tor page): publish the WaaS API :8088 (+ optional Console :8090) as a
   v3 hidden service so clients reach the service with no router; refused while the API has no
   `BANKON_API_TOKEN` unless forced; service self-test dials every published port through tor.
-- **I2P**: enabled on this host (`i2psam` in bitcoin.conf, Core restarted); the Ubuntu `i2pd 2.39.0`
-  package segfaults at start, so the row says so and points at the project PPA (`docs/I2P.md` §6).
+- **I2P**: enabled and live on this host (`i2psam` in bitcoin.conf; the Ubuntu `i2pd 2.39.0` package
+  segfaults at start, i2pd 3.0.0 from the project PPA fixed it; Core published its `.b32.i2p`
+  destination 2026-10-29 03:57 UTC). The row speaks SAM HELLO itself and quotes i2pd's console.
   The I2P row's truth is now a `.b32.i2p` local address (Core's `reachable:i2p` is config, not a
   live SAM session). `docs/tor.md` and `docs/I2P.md` explain both networks with Core source links.
 - **⇄ Clearnet self-test** generalised (`_outside_dial`) and reused by the tunnel proof.
