@@ -30,6 +30,8 @@ for (const verb of ['get', 'post']) {               // async-route safety net (E
   app[verb] = (path, ...hs) => hs.length === 0 ? orig(path) : orig(path, ...hs.map(h =>
     typeof h !== 'function' ? h : (req, res, next) =>
       Promise.resolve().then(() => h(req, res, next)).catch(e => {
+        const where = (e && e.stack || '').split('\n').slice(1).find(l => l.includes('server.mjs')) || '';
+        console.error(`[console] route ${req.method} ${req.path} failed:`, (e && e.message) || e, where.trim());
         if (res.headersSent) return;
         res.status(503).json({ ok: false, error: String((e && e.message) || e), retry: true });
       })));

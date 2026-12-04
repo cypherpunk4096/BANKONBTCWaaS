@@ -89,12 +89,11 @@ window.view-s button.logmini, window.view-s button.core, window.view-s button.ic
 window.view-s button.bankon-stop, window.view-s button.bankon-close { font-size: 13px; padding: 4px 10px; }
 /* M desktop: the stock sizes above - nothing to override */
 /* L television: a 10-foot UI - read from the couch, driven by a remote or a trackpad */
-window.view-l label { font-size: 22px; }
-window.view-l button { min-height: 48px; border-radius: 16px; }
+/* sizes (font-size / min-height) come from _tv_css, scaled to the screen - only shape lives here */
+window.view-l button { border-radius: 16px; }
 window.view-l button.core, window.view-l button.ice, window.view-l button.bankon-stop,
-window.view-l button.bankon-close, window.view-l button.uninstall { font-size: 18px; padding: 8px 18px; }
-window.view-l button.logmini { min-height: 38px; font-size: 16px; padding: 4px 14px; }
-window.view-l textview, window.view-l textview text { font-size: 17px; }
+window.view-l button.bankon-close, window.view-l button.uninstall { padding: 8px 18px; }
+window.view-l button.logmini { padding: 4px 14px; }
 window.view-l scale.logfx slider { min-width: 32px; min-height: 32px; }
 window.view-l scale.logfx trough { min-height: 16px; }
 """
@@ -332,7 +331,7 @@ class Launcher:
         view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True)
         view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         sw = Gtk.ScrolledWindow()
-        sw.set_min_content_height(160)
+        sw.set_min_content_height(120)
         sw.add(view)
         # toolbar inside the accordion: copy the log + three display sizes (S / M / ⛶ max)
         inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -358,19 +357,23 @@ class Launcher:
 
     def _monitor(self):
         """(width, height) in px of the monitor the launcher sits on; 1920×1080 when unknown."""
+        return self._monitor_geom()[:2]
+
+    def _monitor_geom(self):
+        """(width, height, x, y) of that monitor — x/y is its origin on the global screen."""
         try:
             disp = Gdk.Display.get_default()
             gw = self.win.get_window()
             mon = disp.get_monitor_at_window(gw) if gw else disp.get_primary_monitor()
             g = mon.get_geometry()
             if g.width > 0 and g.height > 0:
-                return g.width, g.height
+                return g.width, g.height, g.x, g.y
         except Exception:
             pass
-        return 1920, 1080
+        return 1920, 1080, 0, 0
 
     def _tv_css(self, k):
-        """📺 sizes that follow the screen: the static view-l rules are the 1080p baseline."""
+        """📺 sizes that follow the screen (k = 1 at 1080p): the ONLY place L sizes are defined."""
         css = ("window.view-l label {{ font-size: {0}px; }} "
                "window.view-l button {{ min-height: {1}px; }} "
                "window.view-l button.core, window.view-l button.ice, window.view-l button.bankon-stop, "
@@ -390,12 +393,9 @@ class Launcher:
             pass
 
     def _set_view(self, mode):
-        self._view = mode
+        self._mark_view(mode)
         logs = (self.logx, self.corelogx)
         extras = (self.fxrow, self.wmrow)
-        for m, b in self._viewbtns.items():
-            ctx = b.get_style_context()
-            (ctx.add_class if m == mode else ctx.remove_class)("viewon")
         mw, mh = self._monitor()
         # ⛶ full is fullscreen on WHATEVER device: its typography follows the screen it lands on
         typo = mode if mode != "x" else ("s" if mw < 700 else "l" if mw >= 1600 else "m")
@@ -425,7 +425,7 @@ class Launcher:
             self.status.set_text("view 📱 S mobile — essential choices, thumb-sized.")
         elif mode == "m":               # 🖥 desktop — tools + collapsed log accordions, natural size
             for x in logs:
-                x.show(); self._log_size(x._sw, "m", window=False); x.set_expanded(False)
+                x.show(); self._log_size(x._sw, "s", window=False); x.set_expanded(False)
             for w in extras:
                 w.show()
             GLib.idle_add(lambda: self.win.resize(1, 1) and False)
@@ -436,8 +436,9 @@ class Launcher:
             for w in extras:
                 w.show()
             tw, th = int(mw * 0.72), int(mh * (0.78 if mh >= 1000 else 0.92))
+            _w, _h, ox, oy = self._monitor_geom()          # centre on THIS monitor (TV may not be at 0,0)
             self.win.resize(tw, th)
-            self.win.move(max(0, (mw - tw) // 2), max(0, (mh - th) // 2))
+            self.win.move(ox + max(0, (mw - tw) // 2), oy + max(0, (mh - th) // 2))
             self.status.set_text("view 📺 L television — 10-foot layout; ⛶ fills the screen.")
         else:                           # ⛶ full — the view row stays: the way back
             for x in logs:
@@ -458,6 +459,9 @@ class Launcher:
     def _log_size(self, sw, mode, window=True):
         # S = regular small · M = medium · L = television pane · ⛶ = maximize (window grows too).
         # window=False: a VIEW is sizing the panes and owns the window state itself.
+        if window and self._view == "x":
+            # a per-log button pressed while ⛶ fullscreen: the window is ours again → M desktop
+            self.win.unfullscreen(); self._mark_view("m")
         if mode in ("x", "l"):
             # the pane FILLS the window (expand packing while open) — the window is what's sized
             # to the screen, so keep the floor small: a 768-px laptop must not overflow, a TV fills
@@ -465,10 +469,17 @@ class Launcher:
             if window and mode == "x":
                 self.win.maximize()
         else:
-            sw.set_min_content_height({"s": 160}.get(mode, 340))
+            sw.set_min_content_height({"s": 120}.get(mode, 340))   # S floor: both open still fit 768 px
             if window:
                 self.win.unmaximize()
                 GLib.idle_add(lambda: self.win.resize(1, 1) and False)   # shrink-to-fit
+
+    def _mark_view(self, mode):
+        # the view state + the pressed-orange switcher button, without re-laying the window out
+        self._view = mode
+        for m, b in self._viewbtns.items():
+            ctx = b.get_style_context()
+            (ctx.add_class if m == mode else ctx.remove_class)("viewon")
 
     # ── DOCK / CALL: window choreography with the ₿ANKON (Overview) window via wmctrl ──
     def _wm_list(self):
@@ -601,8 +612,8 @@ class Launcher:
         # and hand the reclaimed space back to the display (shrink-to-fit)
         self.vbox.set_child_packing(x, x.get_expanded(), x.get_expanded(),
                                     0, Gtk.PackType.START)
-        if not x.get_expanded():
-            GLib.idle_add(lambda: self.win.resize(1, 1) and False)   # snaps to natural size
+        if not x.get_expanded() and getattr(self, "_view", "m") not in ("l", "x"):
+            GLib.idle_add(lambda: self.win.resize(1, 1) and False)   # snaps to natural size (not on a TV/full window)
         self.load_log()
 
     @staticmethod
