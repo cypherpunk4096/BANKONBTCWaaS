@@ -81,6 +81,22 @@ button.running, button.running:hover { background-image: none;
 button.core.running, button.core.running:hover { background-image: none;
   box-shadow: inset 0 3px 8px rgba(0,0,0,0.7), 0 1px 2px rgba(0,0,0,0.3);
   background-color: #8a500c; border-color: #5f3806; color: #ffd9a0; }
+/* VIEW typography - the window carries view-s / view-m / view-l; full picks one from the screen */
+/* S mobile: one column, thumb-sized (>=44px) tap targets, legible at arm's length */
+window.view-s label { font-size: 14px; }
+window.view-s button { min-height: 44px; border-radius: 14px; }
+window.view-s button.logmini, window.view-s button.core, window.view-s button.ice,
+window.view-s button.bankon-stop, window.view-s button.bankon-close { font-size: 13px; padding: 4px 10px; }
+/* M desktop: the stock sizes above - nothing to override */
+/* L television: a 10-foot UI - read from the couch, driven by a remote or a trackpad */
+window.view-l label { font-size: 22px; }
+window.view-l button { min-height: 48px; border-radius: 16px; }
+window.view-l button.core, window.view-l button.ice, window.view-l button.bankon-stop,
+window.view-l button.bankon-close, window.view-l button.uninstall { font-size: 18px; padding: 8px 18px; }
+window.view-l button.logmini { min-height: 38px; font-size: 16px; padding: 4px 14px; }
+window.view-l textview, window.view-l textview text { font-size: 17px; }
+window.view-l scale.logfx slider { min-width: 32px; min-height: 32px; }
+window.view-l scale.logfx trough { min-height: 16px; }
 """
 
 
@@ -146,7 +162,8 @@ class Launcher:
         self.close_btn.connect("clicked", self.on_close)
         srow.pack_end(self.close_btn, False, False, 0)
         self.start.add(srow)
-        self.start.set_size_request(-1, 56)
+        self._start_h = 56                            # per-view START height (S 64 · M 56 · L 100)
+        self.start.set_size_request(-1, self._start_h)
         self.start.connect("clicked", self.on_start)
         hrow.pack_start(self.start, True, True, 0)
         self.stop = Gtk.Button(label="■\nstop")
@@ -156,7 +173,7 @@ class Launcher:
         self.stop.connect("clicked", self.on_stop)
         # keep STOP at 1/7 of START's actual width, same height
         self.start.connect("size-allocate",
-                           lambda _w, a: self.stop.set_size_request(max(44, a.width // 7), 56))
+                           lambda _w, a: self.stop.set_size_request(max(44, a.width // 7), self._start_h))
         hrow.pack_start(self.stop, False, False, 0)
         box.pack_start(hrow, False, False, 0)
 
@@ -173,7 +190,9 @@ class Launcher:
         self.ice.set_tooltip_text("Open the ICE controller — thermal + radio kill switch (AIRGAP)")
         self.ice.connect("clicked", self.on_ice)
         crow.pack_start(self.ice, False, False, 0)
-        crow.pack_start(Gtk.Label(), True, True, 0)   # spacer keeps it left + small
+        self._crow_spacer = Gtk.Label()
+        crow.pack_start(self._crow_spacer, True, True, 0)   # spacer keeps it left + small
+        self.crow = crow
         self.uninst = Gtk.Button(label="🗑 uninstall ₿ANKON")
         self.uninst.get_style_context().add_class("uninstall")
         self.uninst.connect("clicked", self.on_uninstall)
@@ -223,10 +242,10 @@ class Launcher:
         vrow = Gtk.Box(spacing=4)
         vrow.pack_start(Gtk.Label(label="view"), False, False, 0)
         self._viewbtns = {}
-        for txt, mode, tip in (("▁ small", "s", "Minimal choices only — the essential buttons"),
-                               ("▢ regular", "r", "Buttons + collapsed log accordions"),
-                               ("▤ medium", "m", "Extra medium — logs shown and expanding"),
-                               ("⛶ full", "x", "Fullscreen — maximized with large logs")):
+        for txt, mode, tip in (("📱 S", "s", "Mobile — one column, thumb-sized buttons, the essential choices"),
+                               ("🖥 M", "m", "Desktop — buttons, tools and the log accordions"),
+                               ("📺 L", "l", "Television — 10-foot layout: big type, big targets, live logs"),
+                               ("⛶ full", "x", "Fullscreen on whatever device this is — typography follows the screen")):
             b = Gtk.Button(label=txt)
             b.set_tooltip_text(tip)
             b.get_style_context().add_class("logmini")
@@ -241,7 +260,7 @@ class Launcher:
 
         w.show_all()
         self._apply_logfx(self.logfx)          # pin the dark log background from launch
-        self._set_view("r")                    # regular is the launch view
+        self._set_view("m")                    # desktop is the launch view
         self.refresh()
         GLib.timeout_add(1500, self.refresh)
 
@@ -334,7 +353,42 @@ class Launcher:
         x.connect("notify::expanded", self._on_expand)
         return x, view
 
-    # ── window VIEW modes: small (minimal) · regular · extra medium (logs) · fullscreen ──
+    # ── window VIEW modes: 📱 S mobile · 🖥 M desktop · 📺 L television · ⛶ full (whatever device) ──
+    VIEW_CLASSES = ("view-s", "view-m", "view-l")
+
+    def _monitor(self):
+        """(width, height) in px of the monitor the launcher sits on; 1920×1080 when unknown."""
+        try:
+            disp = Gdk.Display.get_default()
+            gw = self.win.get_window()
+            mon = disp.get_monitor_at_window(gw) if gw else disp.get_primary_monitor()
+            g = mon.get_geometry()
+            if g.width > 0 and g.height > 0:
+                return g.width, g.height
+        except Exception:
+            pass
+        return 1920, 1080
+
+    def _tv_css(self, k):
+        """📺 sizes that follow the screen: the static view-l rules are the 1080p baseline."""
+        css = ("window.view-l label {{ font-size: {0}px; }} "
+               "window.view-l button {{ min-height: {1}px; }} "
+               "window.view-l button.core, window.view-l button.ice, window.view-l button.bankon-stop, "
+               "window.view-l button.bankon-close, window.view-l button.uninstall {{ font-size: {2}px; }} "
+               "window.view-l button.logmini {{ min-height: {3}px; font-size: {4}px; }} "
+               "window.view-l textview, window.view-l textview text {{ font-size: {5}px; }}"
+               .format(int(22 * k), int(48 * k), int(18 * k), int(38 * k), int(16 * k), int(17 * k))).encode()
+        prov = getattr(self, "_tvprov", None)
+        if prov is None:
+            prov = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov,
+                                                     Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+            self._tvprov = prov
+        try:
+            prov.load_from_data(css)
+        except Exception:
+            pass
+
     def _set_view(self, mode):
         self._view = mode
         logs = (self.logx, self.corelogx)
@@ -342,34 +396,56 @@ class Launcher:
         for m, b in self._viewbtns.items():
             ctx = b.get_style_context()
             (ctx.add_class if m == mode else ctx.remove_class)("viewon")
-        if mode == "s":                 # minimal: the essential choices only
+        mw, mh = self._monitor()
+        # ⛶ full is fullscreen on WHATEVER device: its typography follows the screen it lands on
+        typo = mode if mode != "x" else ("s" if mw < 700 else "l" if mw >= 1600 else "m")
+        wctx = self.win.get_style_context()
+        for c in self.VIEW_CLASSES:
+            wctx.remove_class(c)
+        wctx.add_class("view-" + typo)
+        k = min(2.5, max(0.7, mh / 1080.0))           # TV scale: 1080p = 1.0, 4K = 2.0, 768-px laptop 0.7
+        self._start_h = {"s": 64, "m": 56, "l": int(100 * k)}[typo]
+        self.start.set_size_request(-1, self._start_h)
+        if typo == "l":
+            self._tv_css(k)
+        mobile = typo == "s"
+        # mobile: ⛓ core + 🧊 ICE stretch across the one column; the spacer + uninstall step aside
+        for b in (self.core, self.ice):
+            self.crow.set_child_packing(b, mobile, mobile, 0, Gtk.PackType.START)
+        (self._crow_spacer.hide if mobile else self._crow_spacer.show)()
+        (self.uninst.hide if mobile else self.uninst.show)()
+        if mode != "x":
+            self.win.unfullscreen(); self.win.unmaximize()
+        if mode == "s":                 # 📱 mobile — the essential choices, one thumb-wide column
             for x in logs:
                 x.set_expanded(False); x.hide()
             for w in extras:
                 w.hide()
-            self.win.unmaximize()
+            GLib.idle_add(lambda: self.win.resize(min(390, mw - 20), 1) and False)
+            self.status.set_text("view 📱 S mobile — essential choices, thumb-sized.")
+        elif mode == "m":               # 🖥 desktop — tools + collapsed log accordions, natural size
+            for x in logs:
+                x.show(); self._log_size(x._sw, "m", window=False); x.set_expanded(False)
+            for w in extras:
+                w.show()
             GLib.idle_add(lambda: self.win.resize(1, 1) and False)
-            self.status.set_text("view ▁ small — minimal choices.")
-        elif mode == "r":               # regular: collapsed accordions + tools
+            self.status.set_text("view 🖥 M desktop.")
+        elif mode == "l":               # 📺 television — big type, live logs, ~¾ of the screen, centred
             for x in logs:
-                x.show(); x.set_expanded(False)
+                x.show(); self._log_size(x._sw, "l", window=False); x.set_expanded(True)
             for w in extras:
                 w.show()
-            self.win.unmaximize()
-            GLib.idle_add(lambda: self.win.resize(1, 1) and False)
-            self.status.set_text("view ▢ regular.")
-        elif mode == "m":               # extra medium: the logs, live and expanding
+            tw, th = int(mw * 0.72), int(mh * (0.78 if mh >= 1000 else 0.92))
+            self.win.resize(tw, th)
+            self.win.move(max(0, (mw - tw) // 2), max(0, (mh - th) // 2))
+            self.status.set_text("view 📺 L television — 10-foot layout; ⛶ fills the screen.")
+        else:                           # ⛶ full — the view row stays: the way back
             for x in logs:
-                x.show(); self._log_size(x._sw, "m"); x.set_expanded(True)
+                x.show(); self._log_size(x._sw, "x", window=False); x.set_expanded(True)
             for w in extras:
                 w.show()
-            self.status.set_text("view ▤ extra medium — logs live; accordions expand.")
-        else:                           # fullscreen — the view row stays: the way back
-            for x in logs:
-                x.show(); self._log_size(x._sw, "x"); x.set_expanded(True)
-            for w in extras:
-                w.show()
-            self.status.set_text("view ⛶ fullscreen — ▤ / ▢ / ▁ bring it back down.")
+            self.win.fullscreen()
+            self.status.set_text(f"view ⛶ full on this {mw}×{mh} screen — 📱 / 🖥 / 📺 bring it back down.")
         self.load_log()
 
     def _copy_log(self, view):
@@ -379,14 +455,20 @@ class Launcher:
         cb.set_text(text, -1); cb.store()
         self.status.set_text(f"⧉ copied {len(text.splitlines())} log lines to the clipboard.")
 
-    def _log_size(self, sw, mode):
-        # S = regular small · M = extra medium · ⛶ = maximize (window grows too)
-        if mode == "x":
-            sw.set_min_content_height(560); self.win.maximize()
+    def _log_size(self, sw, mode, window=True):
+        # S = regular small · M = medium · L = television pane · ⛶ = maximize (window grows too).
+        # window=False: a VIEW is sizing the panes and owns the window state itself.
+        if mode in ("x", "l"):
+            # the pane FILLS the window (expand packing while open) — the window is what's sized
+            # to the screen, so keep the floor small: a 768-px laptop must not overflow, a TV fills
+            sw.set_min_content_height(60)
+            if window and mode == "x":
+                self.win.maximize()
         else:
-            sw.set_min_content_height(340 if mode == "m" else 160)
-            self.win.unmaximize()
-            GLib.idle_add(lambda: self.win.resize(1, 1) and False)   # shrink-to-fit
+            sw.set_min_content_height({"s": 160}.get(mode, 340))
+            if window:
+                self.win.unmaximize()
+                GLib.idle_add(lambda: self.win.resize(1, 1) and False)   # shrink-to-fit
 
     # ── DOCK / CALL: window choreography with the ₿ANKON (Overview) window via wmctrl ──
     def _wm_list(self):

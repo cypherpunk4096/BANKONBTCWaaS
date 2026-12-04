@@ -17,11 +17,23 @@ import { createChainExporter } from './chain-exporter.mjs';
 // RESILIENCE: a diagnostics server must survive the node being down. A background warmer's rpc()
 // (fetch) rejects with ECONNREFUSED when bitcoind is off; without this guard that stray rejection
 // would crash the whole Console. Log and keep serving (stale cache + "node down" status).
-process.on('unhandledRejection', (e) => console.error('[console] unhandledRejection:', (e && e.message) || e));
+process.on('unhandledRejection', (e) => {
+  const where = (e && e.stack || '').split('\n').slice(1).find(l => l.includes('server.mjs')) || '';
+  console.error('[console] unhandledRejection:', (e && e.message) || e, where.trim());
+});
 process.on('uncaughtException', (e) => console.error('[console] uncaughtException:', (e && e.message) || e));
 
 const __dir = dirname(fileURLToPath(import.meta.url));
 const app = express();
+for (const verb of ['get', 'post']) {               // async-route safety net (Express 4 has none)
+  const orig = app[verb].bind(app);
+  app[verb] = (path, ...hs) => hs.length === 0 ? orig(path) : orig(path, ...hs.map(h =>
+    typeof h !== 'function' ? h : (req, res, next) =>
+      Promise.resolve().then(() => h(req, res, next)).catch(e => {
+        if (res.headersSent) return;
+        res.status(503).json({ ok: false, error: String((e && e.message) || e), retry: true });
+      })));
+}
 app.set('trust proxy', true);
 app.use(express.json({ limit: '32kb' }));
 // no-store on HTML: the whole UI is one inline-JS index.html — a browser-cached stale copy
@@ -229,7 +241,10 @@ async function rpcCached(node, method, params = [], wallet = null, timeoutMs = n
   else {
     p = rpc(node, method, params, wallet, timeoutMs);
     COALESCE.set(k, p);
-    p.finally(() => { if (COALESCE.get(k) === p) COALESCE.delete(k); });
+    // .finally() returns a NEW promise that re-rejects when p rejects; swallow that derived one or
+    // every failed RPC (node choked during IBD) surfaces as an unhandledRejection — the real one
+    // is still awaited + caught below.
+    p.finally(() => { if (COALESCE.get(k) === p) COALESCE.delete(k); }).catch(() => {});
   }
   try {
     const value = await p;

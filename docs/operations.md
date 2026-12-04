@@ -32,10 +32,14 @@ at it (it never clobbers a real directory).
 the whole tree and desktop entries but never touches Core, the blockchain, or wallets), and live
 **₿ANKON + Bitcoin Core log accordions** that fully reclaim window space when collapsed.
 
-- **View modes** — a switcher row (`▁ small · ▢ regular · ▤ medium · ⛶ full`) visible in *every*
-  view: **small** = minimal choices only (logs/tools hidden, shrink-to-fit); **regular** =
-  collapsed accordions (launch default); **extra medium** = both logs open and expanding;
-  **fullscreen** = maximized with large logs — the switcher stays, so ▤/▢/▁ always bring it back.
+- **View modes** — a switcher row (`📱 S · 🖥 M · 📺 L · ⛶ full`) visible in *every* view, one
+  layout per kind of device: **S mobile** = one thumb-wide column (≤ 390 px), 44 px tap targets,
+  the essential buttons only (logs/tools hidden); **M desktop** = buttons, tools and the collapsed
+  log accordions at natural size (launch default); **L television** = a 10-foot layout — type and
+  targets scale with the screen height (1080p = 1×, 4K = 2×, a 768-px laptop ≈ 0.7×), both logs
+  open, the window takes ~¾ of the screen, centred; **⛶ full** = true fullscreen on *whatever*
+  device it lands on, borrowing S/M/L typography from the screen width (< 700 / < 1600 / ≥ 1600 px).
+  The switcher stays in every view, so 📱/🖥/📺 always bring it back down.
 - **Log tools** — each accordion has `⧉ Copy` (visible log → clipboard) and `S / M / ⛶` per-log
   sizes; a **🔅–🔆 opacity slider** fades both panels (transparency primary, brightness a minor
   augment; the log background is pinned dark so it can never white-out).
