@@ -7,11 +7,64 @@ Four pages, every number honest, every action a single task evidenced to .histor
                   PCP · UPnP · Tor onion · I2P · ufw · tunnel) + one button per path the host can act on
                   + the onion SELF-TEST (dial our own .onion through Tor)
   ⇶ Peers         manual peers (addnode add / onetry / remove) with connected state
+  🕸 Peers · load  the peer-count dial (🪶 minimal 8+blocksonly · 🐢 16 · ⚖ 64 default · 🚀 128 ·
+                  🔥 256 · custom) with the node's measured network use over time and a per-setting
+                  table, so the optimal setting is READ off the evidence, not guessed
   🩺 Diagnostics  link · gateway · route · internet · DNS · MTU · PHY · errors · drops — from ping,
                   ip, getent, iw; re-run on demand; copy as text
 Qt only here; everything it calls lives in services/ice_netkeep.py · ice_lan.py · ice_reach.py."""
-import time
+import os, subprocess, json, time
 from PySide6 import QtCore, QtWidgets, QtGui
+
+CORE_TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bankon-core-resources.py")
+ORANGE, GREEN, BLUE = "#F7931A", "#16C784", "#00BFFF"
+
+
+class NetUseChart(QtWidgets.QWidget):
+    """Network use over time (QPainter, static — repaints only when fed): orange = bytes IN
+    per second, green = bytes OUT, faint blue = connected peers (right axis). Vertical ticks mark
+    where the configured maxconnections changed, so cause and effect sit on the same axis."""
+    def __init__(self):
+        super().__init__(); self.setMinimumHeight(170); self._pts = []; self._marks = []; self._fmt = None
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+    def feed(self, pts, marks, fmt_rate):
+        self._pts, self._marks, self._fmt = pts, marks, fmt_rate; self.update()
+    def paintEvent(self, e):
+        qp = QtGui.QPainter(self); qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        W, H = self.width(), self.height(); qp.fillRect(0, 0, W, H, QtGui.QColor("#070d14"))
+        L, R, T, B = 58, 44, 10, 22; w, h = W - L - R, H - T - B
+        if not self._pts or w < 20 or h < 20:
+            qp.setPen(QtGui.QColor(DIM)); qp.drawText(self.rect(), QtCore.Qt.AlignCenter, "no samples in this window yet — one per minute while ₿ANKON runs"); return
+        t0, t1 = self._pts[0][0], self._pts[-1][0]; span = max(1.0, t1 - t0)
+        ymax = max(max(p[1] or 0, p[2] or 0) for p in self._pts) or 1.0
+        pmax = max((p[3] or 0) for p in self._pts) or 1.0
+        X = lambda t: L + (t - t0) / span * w
+        Y = lambda v: T + h - (v / ymax) * h
+        P = lambda n: T + h - (n / pmax) * h
+        qp.setPen(QtGui.QPen(QtGui.QColor("#0e2738"), 1))
+        for k in range(5):
+            y = T + h * k / 4; qp.drawLine(L, y, L + w, y)
+            qp.setPen(QtGui.QColor("#5a6b7b")); qp.drawText(QtCore.QRectF(0, y - 7, L - 6, 14), QtCore.Qt.AlignRight, self._fmt(ymax * (1 - k / 4)))
+            qp.drawText(QtCore.QRectF(L + w + 4, y - 7, R, 14), QtCore.Qt.AlignLeft, f"{pmax * (1 - k / 4):.0f}p")
+            qp.setPen(QtGui.QPen(QtGui.QColor("#0e2738"), 1))
+        for t, lab in self._marks:                                   # setting changes
+            x = X(t); qp.setPen(QtGui.QPen(QtGui.QColor(BLUE), 1, QtCore.Qt.DashLine)); qp.drawLine(x, T, x, T + h)
+            qp.setPen(QtGui.QColor(BLUE)); qp.drawText(QtCore.QPointF(x + 3, T + 11), lab)
+        for col, idx, width in ((QtGui.QColor(0, 191, 255, 110), 3, 1.0), (QtGui.QColor(GREEN), 2, 1.6), (QtGui.QColor(ORANGE), 1, 1.6)):
+            path = QtGui.QPainterPath(); first = True
+            for p in self._pts:
+                v = p[idx]
+                if v is None: continue
+                pt = QtCore.QPointF(X(p[0]), (P if idx == 3 else Y)(v))
+                path.moveTo(pt) if first else path.lineTo(pt); first = False
+            qp.setPen(QtGui.QPen(col, width)); qp.drawPath(path)
+        qp.setPen(QtGui.QColor("#5a6b7b"))
+        for frac in (0.0, 0.5, 1.0):
+            t = t0 + span * frac; lab = time.strftime("%d %H:%M", time.localtime(t))
+            qp.drawText(QtCore.QRectF(X(t) - 40, T + h + 4, 80, 16), QtCore.Qt.AlignCenter, lab)
+        qp.setPen(QtGui.QColor(ORANGE)); qp.drawText(QtCore.QPointF(L + 6, T + h - 6), "▼ in B/s")
+        qp.setPen(QtGui.QColor(GREEN)); qp.drawText(QtCore.QPointF(L + 70, T + h - 6), "▲ out B/s")
+        qp.setPen(QtGui.QColor(BLUE)); qp.drawText(QtCore.QPointF(L + 140, T + h - 6), "— peers (right axis)")
 
 OK, WARN, BAD, DIM = "#16C784", "#F7931A", "#f85149", "#5a6b7b"
 STATE_COL = {"working": OK, "configured": WARN, "installed": WARN, "candidate": WARN, "available": DIM,
@@ -36,6 +89,7 @@ class ConnectionsDialog(QtWidgets.QDialog):
         self.tabs.addTab(self._tor_page(), "🧅 Tor")
         self.tabs.addTab(self._tunnel_page(), "🚇 Tunnel")
         self.tabs.addTab(self._peers_page(), "⇶ Peers")
+        self.tabs.addTab(self._load_page(), "🕸 Peers · load")
         self.tabs.addTab(self._diag_page(), "🩺 Diagnostics")
         self.status = QtWidgets.QLabel("every action here is a single task and is recorded in the ICE .history")
         self.status.setStyleSheet(f"color:{DIM}"); self.status.setWordWrap(True); lay.addWidget(self.status)
@@ -52,7 +106,13 @@ class ConnectionsDialog(QtWidgets.QDialog):
             from services import history_service as H; H.append("ice-connections", **f)
         except Exception: pass
     def _on_tab(self, i):
-        (self._wifi_scan, self._reach_refresh, self._tor_refresh, self._tunnel_refresh, self._peers_refresh, self._diag_run)[i]() if i < 6 else None
+        fns = (self._wifi_scan, self._reach_refresh, self._tor_refresh, self._tunnel_refresh, self._peers_refresh, self._load_refresh, self._diag_run)
+        if i < len(fns): fns[i]()
+    def open_page(self, title_prefix):
+        """Show the dialog on the page whose tab text starts with `title_prefix`."""
+        for i in range(self.tabs.count()):
+            if self.tabs.tabText(i).startswith(title_prefix): self.tabs.setCurrentIndex(i); break
+        self.show(); self.raise_(); self.activateWindow()
     @staticmethod
     def _table(cols):
         t = QtWidgets.QTableWidget(0, len(cols)); t.setHorizontalHeaderLabels(cols); t.verticalHeader().setVisible(False)
@@ -385,6 +445,103 @@ class ConnectionsDialog(QtWidgets.QDialog):
         def done(res):
             ok, msg = res; self._say(("✓ " if ok else "✗ ") + msg, OK if ok else BAD); self._ev(action="addnode", mode=mode, addr=addr, ok=ok); self._peers_refresh()
         self._bg(lambda: self.R.addnode(addr, mode), done)
+    # ================= 🕸 Peers · load =================
+    PROFILES = (("minimal", "🪶 minimal 8", "8 connections + blocksonly: outbound only, no tx relay (~90 % less bandwidth); blocks still arrive, your own txs still broadcast; fee estimates go stale"),
+                ("lean", "🐢 lean 16", "16 connections"), ("default", "⚖ default 64", "64 connections — BANKON's default (Core's own is 125)"),
+                ("wide", "🚀 wide 128", "128 connections"), ("max", "🔥 max 256", "256 connections — bounded by ulimit -n; Core trims what the host cannot hold"))
+    def _load_page(self):
+        w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)
+        hd = QtWidgets.QLabel("peer-count dial + the node's MEASURED network use over time, per setting — lowering is applied live "
+                              "(excess peers disconnected, inbound first); raising takes a restart. Samples: one per minute into .history.")
+        hd.setStyleSheet(f"color:{DIM}"); hd.setWordWrap(True); v.addWidget(hd)
+        self.ld_now = _mono(QtWidgets.QLabel("reading…")); self.ld_now.setWordWrap(True); v.addWidget(self.ld_now)
+        row = QtWidgets.QHBoxLayout(); self.ld_btns = {}
+        for key, label, tip in self.PROFILES:
+            b = QtWidgets.QPushButton(label); b.setToolTip(tip); b.setCheckable(True)
+            b.clicked.connect(lambda _c, k=key: self._load_set(k)); row.addWidget(b); self.ld_btns[key] = b
+        self.ld_spin = QtWidgets.QSpinBox(); self.ld_spin.setRange(1, 512); self.ld_spin.setValue(64); self.ld_spin.setToolTip("custom maxconnections (1–512)")
+        row.addWidget(self.ld_spin)
+        b = QtWidgets.QPushButton("apply custom"); b.clicked.connect(lambda: self._load_set(str(self.ld_spin.value()))); row.addWidget(b)
+        b = QtWidgets.QPushButton("⟲ your own conf"); b.setToolTip("drop the override — bitcoin.conf's own maxconnections (or Core's 125) is live again after a restart")
+        b.clicked.connect(lambda: self._load_set(None)); row.addWidget(b)
+        self.ld_restart = QtWidgets.QPushButton("↻ restart node to apply"); self.ld_restart.setObjectName("secondary"); self.ld_restart.setVisible(False)
+        self.ld_restart.clicked.connect(self._load_restart); row.addWidget(self.ld_restart); row.addStretch(1); v.addLayout(row)
+        wr = QtWidgets.QHBoxLayout(); wr.addWidget(QtWidgets.QLabel("window"))
+        self.ld_win = QtWidgets.QComboBox()
+        from services import netuse as NU
+        for lab, hrs in NU.WINDOWS: self.ld_win.addItem(lab, hrs)
+        self.ld_win.setCurrentText("24 h"); self.ld_win.currentIndexChanged.connect(lambda _i: self._load_refresh()); wr.addWidget(self.ld_win)
+        self.ld_avg = _mono(QtWidgets.QLabel("")); wr.addWidget(self.ld_avg, 1)
+        b = QtWidgets.QPushButton("↻"); b.clicked.connect(self._load_refresh); wr.addWidget(b); v.addLayout(wr)
+        self.ld_chart = NetUseChart(); v.addWidget(self.ld_chart, 2)
+        self.ld_tbl = self._table(["maxconnections", "samples (min)", "avg ▼ in", "avg ▲ out", "avg peers (in / out)", "per peer", "functional ≥ 8"])
+        self.ld_tbl.setMaximumHeight(150); v.addWidget(self.ld_tbl, 1)
+        self.ld_verdict = QtWidgets.QLabel("—"); self.ld_verdict.setWordWrap(True); self.ld_verdict.setStyleSheet(f"color:{BLUE};font-weight:700"); v.addWidget(self.ld_verdict)
+        return w
+    def _core(self, *args):
+        r = subprocess.run([CORE_TOOL, *args], capture_output=True, text=True, timeout=700)
+        if r.returncode != 0: raise RuntimeError((r.stderr or r.stdout).strip()[-200:] or f"exit {r.returncode}")
+        return json.loads(r.stdout)
+    def _load_refresh(self):
+        hours = self.ld_win.currentData() or 24
+        fr = self._fmt.get("fmt_rate", lambda b: f"{b:.0f} B/s" if b is not None else "—")
+        def work():
+            from services import netuse as NU
+            from services.rpc_service import rpc
+            rows = NU.load(hours); sm = NU.summarize(rows); now = NU.setting_now()
+            try: ni = rpc("getnetworkinfo", timeout=8) or {}
+            except Exception: ni = {}
+            try: st = self._core("peers")
+            except Exception: st = {}
+            return rows, sm, now, ni, st
+        def done(res):
+            rows, sm, now, ni, st = res
+            pe = st.get("peers"); applied = st.get("applied"); pend = st.get("pending_restart")
+            prof = (pe or {}).get("profile") if pe else None
+            for k, b in self.ld_btns.items(): b.setChecked(k == prof)
+            if pe and prof == "custom": self.ld_spin.setValue(int(pe["n"]))
+            live = (f"{ni.get('connections')} connected ({ni.get('connections_in')} in / {ni.get('connections_out')} out)"
+                    if ni.get("connections") is not None else "node not answering")
+            self.ld_now.setText(f"configured maxconnections {now['maxconn']} ← {now['source']}"
+                                + (" + blocksonly" if now['blocksonly'] else "")
+                                + (f" · running node started with {applied}" if applied is not None else " · running node: its own conf")
+                                + f" · live: {live}")
+            self.ld_restart.setVisible(bool(pend))
+            fr_ = lambda b: fr(int(b)) if b is not None else "—"
+            self.ld_avg.setText(f"avg ▼{fr_(sm['avgIn'])} ▲{fr_(sm['avgOut'])} · peak ▼{fr_(sm['peakIn'])} · {sm['samples']} samples"
+                                + (f" · avg {sm['avgPeers']:.0f} peers" if sm['avgPeers'] is not None else ""))
+            from services import netuse as NU
+            marks, last = [], None
+            for r in rows:
+                if r["maxConn"] != last and r["maxConn"] is not None: marks.append((r["t"], str(r["maxConn"]))); last = r["maxConn"]
+            self.ld_chart.feed(NU.series(rows), marks[1:] if marks else [], lambda b: fr(int(b)) if b else "0")
+            self._fill(self.ld_tbl, [[b["maxConn"], b["samples"], fr_(b["avgIn"]), fr_(b["avgOut"]),
+                                     (f"{b['avgPeers']:.0f} ({b['avgPeersIn']:.0f} / {b['avgPeersOut']:.0f})" if b["avgPeers"] is not None else "—"),
+                                     fr_(b["perPeer"]), "✓" if b["functional"] else ("✗" if b["avgPeers"] is not None else "?")] for b in sm["buckets"]],
+                       [OK if b["functional"] else DIM for b in sm["buckets"]])
+            self.ld_verdict.setText("🕸 " + NU.verdict(sm, now))
+        self._bg(work, done)
+    def _load_set(self, spec):
+        args = ("peers", "default") if spec is None else ("peers", "set", spec)
+        self._say(f"applying peers {spec or 'default'}…")
+        def done(res):
+            trim = res.get("trim"); pend = res.get("pending_restart")
+            self._say(("✓ " + (f"peers {res['peers']['n']}" if res.get("peers") else "your own conf")
+                       + (f" · {trim}" if trim else "") + (" · ↻ restart to apply the raise" if pend else "")), OK)
+            self._ev(action="peers", spec=spec, trim=trim, pending_restart=pend)
+            try: from services import netuse as NU; NU._cache["t"] = 0.0
+            except Exception: pass
+            self._load_refresh()
+        self._bg(lambda: self._core(*args), done)
+    def _load_restart(self):
+        m = QtWidgets.QMessageBox(self); m.setIcon(QtWidgets.QMessageBox.Question); m.setWindowTitle("restart ₿itcoin Core?")
+        m.setText("Restart the node now to apply the new maxconnections? Peers reconnect over the next minutes; wallet RPCs pause during the restart.")
+        m.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No); m.setDefaultButton(QtWidgets.QMessageBox.No)
+        if m.exec() != QtWidgets.QMessageBox.Yes: return
+        self._say("restarting the node (systemd)…", WARN)
+        def done(res):
+            self._say("✓ " + str(res.get("restart")), OK); self._ev(action="peers-restart", result=res.get("restart")); self._load_refresh()
+        self._bg(lambda: self._core("restart"), done)
     # ================= 🩺 Diagnostics =================
     def _diag_page(self):
         w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w)

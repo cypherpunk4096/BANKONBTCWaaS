@@ -177,6 +177,32 @@ extension (`extensions/tunnel.py`) is the reverse tunnel as a panel and CLI (`--
 account on any public host; the service onion gives WaaS clients a door. Deep dives: `docs/tor.md`,
 `docs/I2P.md`, `docs/reversetunnel.md`.
 
+### B4. 🕸 Peers · load — the peer-count dial, judged by evidence
+
+**Where:** Qt I.C.E. tab → `🕸 Peers · load…` (a page of the 🔌 Connections dialog), plus a one-line
+status under the buttons. **Backend:** `bankon-core-resources.py peers …` (shared with the ⚙ dial).
+
+| profile | maxconnections | notes |
+|---|---|---|
+| 🪶 minimal | 8 + `blocksonly=1` + `maxuploadtarget=50` | hyper-efficient for an extreme network limit: 8 outbound, no inbound, no tx relay (~90 % less bandwidth). Blocks still arrive, your own transactions still broadcast; fee estimates go stale |
+| 🐢 lean | 16 | |
+| ⚖ default | 64 | BANKON's default (Bitcoin Core's own is 125) |
+| 🚀 wide | 128 | |
+| 🔥 max | 256 | bounded by `ulimit -n`; Core trims what the host cannot hold |
+| ⚙ custom | 1–512 | spin box |
+
+- **Lowering is applied live**: the excess peers are disconnected now (inbound first, then the youngest
+  non-manual outbound). **Raising needs a restart** — the page shows `↻ restart node to apply` only then.
+- The override rides in the same managed `bitcoin.conf` block as the ⚙ dial and **wins over the level**;
+  `⟲ your own conf` drops it and your original `maxconnections` is live again after a restart.
+- **Network impact over time:** ₿ANKON writes one `net` sample a minute to the ICE `.history`
+  (bytes in/out per second from `getnettotals`, peers in/out, the configured `maxconnections`). The page
+  charts in/out/peers over 1 h · 6 h · 24 h · 7 d, marks every setting change on the time axis, and tables
+  each setting's samples, average in/out, average peers and bytes per peer.
+- **Optimal = read, not guessed:** the lowest-bandwidth setting with ≥ 10 samples that still averaged
+  ≥ 8 peers (the outbound floor below which a node can stall). Until two settings have evidence the
+  verdict says so. Shredding `.history` (a feature) resets the evidence.
+
 ### C. Firewall (ufw) — the software wall
 ICE is Intrusion Countermeasure Electronics; it controls the **firewall** directly. The Network-wall
 section shows a live `🛡 firewall (ufw)` status (active/inactive + rule count, refreshed ~12 s) with

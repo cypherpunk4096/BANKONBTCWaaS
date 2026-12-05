@@ -9,6 +9,15 @@ Used by the launcher slider, by I.C.E. (autonomous thermal backoff) and from the
     bankon-core-resources.py set N [--live-only] [--restart]
     bankon-core-resources.py enable-cgroup       (root) delegate the cpu/io controllers to the user
                                                  slice so CPUQuota works live; persists via a drop-in
+    bankon-core-resources.py peers               → peer profile state (I.C.E. 🕸 Peers · load)
+    bankon-core-resources.py peers set <N|minimal|lean|default|wide|max> [--blocksonly] [--restart]
+    bankon-core-resources.py peers default       drop the peer override (your own maxconnections)
+
+PEER profiles (maxconnections, independent of the dial level — the override wins over the level):
+  🪶 minimal 8 + blocksonly   hyper-efficient: 8 outbound, no inbound, no tx relay (~90 % less
+                              bandwidth); blocks still arrive and your own txs still broadcast
+  🐢 lean 16 · ⚖ default 64 · 🚀 wide 128 · 🔥 max 256 (bounded by `ulimit -n`; Core trims)
+  Lowering is applied LIVE by disconnecting the excess (inbound first); raising needs a restart.
 
 LIVE levers — apply instantly to the running bitcoind, no restart, no root:
   • CPU affinity (taskset)   how many cores bitcoind's threads may run on
@@ -34,7 +43,15 @@ LEVELS = {
     3: dict(cores=0.75, quota=85,   mem="3500M", conf=dict(dbcache=2048, par=3, maxconnections=80,  maxmempool=300, maxuploadtarget=0,   rpcthreads=16, rpcworkqueue=256)),
     4: dict(cores=1.0,  quota=None, mem=None,    conf=None),
 }
-MANAGED = ("dbcache", "par", "maxconnections", "maxmempool", "maxuploadtarget", "rpcthreads", "rpcworkqueue")
+MANAGED = ("dbcache", "par", "maxconnections", "maxmempool", "maxuploadtarget", "rpcthreads", "rpcworkqueue", "blocksonly")
+PEERS = {   # profile → conf keys; "default" is BANKON's default (Core's own is 125)
+    "minimal": dict(maxconnections=8, blocksonly=1, maxuploadtarget=50),
+    "lean":    dict(maxconnections=16),
+    "default": dict(maxconnections=64),
+    "wide":    dict(maxconnections=128),
+    "max":     dict(maxconnections=256),
+}
+PEER_ICONS = {"minimal": "🪶", "lean": "🐢", "default": "⚖", "wide": "🚀", "max": "🔥", "custom": "⚙"}
 BEGIN, END = "# >>> bankon-core-resources", "# <<< bankon-core-resources"
 
 
@@ -138,28 +155,35 @@ def write_conf(level):
     orig = st.get("original_conf") or original_values(text)
     st["original_conf"] = orig
     body = _strip_block(text)
+    body = re.sub(r"^# bankon-core-resources moved:\s*", "", body, flags=re.M)   # start from the originals
+    # what the block will set: the level's levers, then the peer override on top (it wins)
+    conf = dict(LEVELS[level]["conf"] or {})
+    if level != 4 and not conf.get("maxuploadtarget") and orig.get("maxuploadtarget") is not None:
+        conf["maxuploadtarget"] = orig["maxuploadtarget"]
+    peers = st.get("peers")
+    if peers:
+        conf["maxconnections"] = int(peers["n"])
+        if peers.get("blocksonly"): conf["blocksonly"] = 1
+        elif "blocksonly" in conf: del conf["blocksonly"]
+        if peers.get("maxuploadtarget") is not None: conf["maxuploadtarget"] = peers["maxuploadtarget"]
+    if level == 4 and not conf.get("maxuploadtarget"): conf.pop("maxuploadtarget", None)
+    setkeys = [k for k in MANAGED if conf.get(k) is not None]
     lines = []
-    for line in body.splitlines():
+    for line in body.splitlines():                       # first value wins in Core: move ONLY the keys we set
         m = re.match(r"^\s*([a-z]+)\s*=\s*(\S+)\s*$", line)
-        if m and m.group(1) in MANAGED:
+        if m and m.group(1) in setkeys:
             lines.append(f"# bankon-core-resources moved: {line.strip()}")
         else:
             lines.append(line)
     body = "\n".join(lines).rstrip("\n") + "\n"
-    if level == 4:
-        # restore: uncomment the moved originals, no block
-        body = re.sub(r"^# bankon-core-resources moved:\s*", "", body, flags=re.M)
-        new = body
+    if not setkeys:
+        new = body                                        # full restore: originals live, no block
     else:
-        conf = dict(LEVELS[level]["conf"])
-        block = [f"{BEGIN} (level {level} {NAMES[level]}) — written {time.strftime('%Y-%m-%d %H:%M')}; applied on restart >>>"]
-        for k in MANAGED:
-            v = conf.get(k)
-            if k == "maxuploadtarget" and not v:
-                v = orig.get(k)
-                if v is None: continue
-            block.append(f"{k}={v}")
-        block.append(f"{END} — slide to 🔥 full to restore your own values <<<")
+        what = (f"level {level} {NAMES[level]}" if level != 4 else "your conf") + \
+               (f" + peers {peers.get('profile', 'custom')} {peers['n']}" if peers else "")
+        block = [f"{BEGIN} ({what}) — written {time.strftime('%Y-%m-%d %H:%M')}; applied on restart >>>"]
+        block += [f"{k}={conf[k]}" for k in setkeys]
+        block.append(f"{END} — slide to 🔥 full / peers default to restore your own values <<<")
         new = body + "\n" + "\n".join(block) + "\n"
     if new != text:
         tmp = CONF + ".tmp"
@@ -208,6 +232,81 @@ def set_network(active):
     return ("on" if active else "paused") if rc == 0 else f"rpc busy ({out.splitlines()[-1][:60] if out else 'timeout'})"
 
 
+def _cli(*args, timeout=12):
+    rc, out = _as_user([CLI, f"-datadir={DATADIR}", "-rpcclienttimeout=8", *args], timeout=timeout)
+    return rc, out
+
+
+def trim_peers(n):
+    """LIVE: when the node holds more than n connections, drop the excess now — inbound first,
+    then the youngest non-manual outbound. Core refills up to its running maxconnections, so
+    this is the immediate relief; the conf makes it stick after a restart."""
+    if not _pids(): return None
+    rc, out = _cli("getpeerinfo", timeout=15)
+    if rc != 0: return f"rpc busy ({(out or 'timeout').splitlines()[-1][:60]})"
+    try: peers = json.loads(out)
+    except ValueError: return "unreadable getpeerinfo"
+    excess = len(peers) - int(n)
+    if excess <= 0: return f"{len(peers)} connected ≤ {n}: nothing to trim"
+    order = sorted(peers, key=lambda p: (0 if p.get("inbound") else 1, -(p.get("conntime") or 0)))
+    victims = [p for p in order if p.get("connection_type") != "manual"][:excess]
+    dropped = 0
+    for p in victims:
+        rc, _ = _cli("disconnectnode", "", str(p["id"]), timeout=6)
+        dropped += rc == 0
+    return f"disconnected {dropped} of {len(peers)} (inbound first) → ≤ {n}"
+
+
+def set_peers(spec, blocksonly=None, restart=False):
+    """Set the peer profile (name or a number 1–512). Writes the conf block, trims live."""
+    st = load_state()
+    if spec in PEERS:
+        prof = dict(PEERS[spec]); profile = spec
+        if blocksonly is not None: prof["blocksonly"] = int(bool(blocksonly))
+    else:
+        n = max(1, min(512, int(spec)))
+        profile = next((k for k, v in PEERS.items() if v["maxconnections"] == n and not (v.get("blocksonly") and not blocksonly)), "custom")
+        prof = dict(maxconnections=n, blocksonly=int(bool(blocksonly)))
+    st["peers"] = dict(n=prof["maxconnections"], profile=profile, blocksonly=bool(prof.get("blocksonly")),
+                       maxuploadtarget=prof.get("maxuploadtarget"), ts=time.time())
+    save_state(st)
+    write_conf(st.get("conf_level", 4))
+    st = load_state()
+    res = dict(peers=st["peers"], icon=PEER_ICONS.get(profile, "⚙"))
+    res["trim"] = trim_peers(prof["maxconnections"])
+    applied = st.get("applied_peers")                        # what the running node was started with
+    st["pending_restart_peers"] = bool(_pids()) and not restart and (applied != st["peers"]["n"] or bool(prof.get("blocksonly")) != bool(st.get("applied_blocksonly")))
+    if restart:
+        res["restart"] = restart_node(); st["pending_restart_peers"] = False
+        st["applied_peers"] = st["peers"]["n"]; st["applied_blocksonly"] = bool(prof.get("blocksonly"))
+        st["pending_restart"] = False; st["applied_conf_level"] = st.get("conf_level", 4)
+    save_state(st)
+    res["pending_restart"] = st["pending_restart_peers"]
+    return res
+
+
+def clear_peers(restart=False):
+    st = load_state(); st["peers"] = None; save_state(st)
+    write_conf(st.get("conf_level", 4))
+    st = load_state()
+    st["pending_restart_peers"] = bool(_pids()) and not restart and st.get("applied_peers") is not None
+    res = dict(peers=None, conf="your own maxconnections is live again")
+    if restart:
+        res["restart"] = restart_node(); st["pending_restart_peers"] = False
+        st["applied_peers"] = None; st["applied_blocksonly"] = False
+    save_state(st); res["pending_restart"] = st["pending_restart_peers"]
+    return res
+
+
+def peers_state():
+    st = load_state(); pe = st.get("peers")
+    orig = (st.get("original_conf") or original_values(read_conf())).get("maxconnections")
+    return dict(peers=pe, profiles={k: dict(v, icon=PEER_ICONS[k]) for k, v in PEERS.items()},
+                effective=(pe["n"] if pe else (int(orig) if orig else 125)),       # Core default 125
+                own_maxconnections=orig, applied=st.get("applied_peers"), applied_blocksonly=st.get("applied_blocksonly", False),
+                pending_restart=st.get("pending_restart_peers", False), running=bool(_pids()))
+
+
 def restart_node():
     rc, out = _sysctl("is-active", UNIT, timeout=10)
     if out.strip() == "active":
@@ -230,6 +329,7 @@ def get():
                 affinity=aff, unit=dict(l.split("=", 1) for l in props.splitlines() if "=" in l) if rc == 0 else {},
                 conf_level=st.get("conf_level", 4), pending_restart=st.get("pending_restart", False),
                 cpu_quota_available=cpu_controller_available(), levels={k: f"{ICONS[k]} {v}" for k, v in NAMES.items()},
+                peers=st.get("peers"), pending_restart_peers=st.get("pending_restart_peers", False),
                 state_file=STATE, conf=CONF)
 
 
@@ -292,8 +392,16 @@ def main(argv):
     if argv[0] == "enable-cgroup":
         print(json.dumps(enable_cgroup(), indent=2)); return 0
     if argv[0] == "restart":
-        r = restart_node(); st = load_state(); st["pending_restart"] = False; st["applied_conf_level"] = st.get("conf_level", 4); save_state(st)
+        r = restart_node(); st = load_state(); st["pending_restart"] = False; st["applied_conf_level"] = st.get("conf_level", 4)
+        st["pending_restart_peers"] = False; st["applied_peers"] = (st.get("peers") or {}).get("n"); st["applied_blocksonly"] = bool((st.get("peers") or {}).get("blocksonly"))
+        save_state(st)
         print(json.dumps(dict(restart=r, pending_restart=False), indent=2)); return 0
+    if argv[0] == "peers":
+        if len(argv) == 1: print(json.dumps(peers_state(), indent=2)); return 0
+        if argv[1] == "default": print(json.dumps(clear_peers("--restart" in argv), indent=2)); return 0
+        if argv[1] == "set" and len(argv) > 2:
+            print(json.dumps(set_peers(argv[2], "--blocksonly" in argv or None, "--restart" in argv), indent=2)); return 0
+        sys.exit("usage: peers | peers set <N|minimal|lean|default|wide|max> [--blocksonly] [--restart] | peers default [--restart]")
     print(__doc__); return 2
 
 

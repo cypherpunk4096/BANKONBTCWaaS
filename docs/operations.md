@@ -133,3 +133,14 @@ every poll against a 7 GB log on a USB disk; 4,600 greps piled up in disk-wait, 
 hit 4,600, the CPU sat at 95 °C under the kernel's idle injector and the node fell 230 blocks
 behind. Every console log read is now a bounded in-process tail (`lastLogLines`, ≤ 32 MB), and
 this dial is the operator's lever when the machine itself is the bottleneck.
+
+### 🕸 Peer profiles (same tool)
+
+```
+bankon-core-resources.py peers                      # state: override · profiles · effective · pending
+bankon-core-resources.py peers set 64               # or minimal | lean | default | wide | max | 1–512
+bankon-core-resources.py peers set 8 --blocksonly   # hyper-efficient; blocks + own txs still work
+bankon-core-resources.py peers default [--restart]  # back to your own maxconnections
+```
+Lowering disconnects the excess live (inbound first); raising takes a restart (`restart`). The override
+is written into the managed block together with the dial level and wins over it. See docs/ICE.md §B4.

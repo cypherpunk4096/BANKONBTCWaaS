@@ -6784,7 +6784,15 @@ class IceTab(QtWidgets.QWidget):
         conn = QtWidgets.QPushButton("🔌 Connections… (set up · reach · diagnose)"); conn.setObjectName("secondary")
         conn.setToolTip("📶 Wi-Fi scan/connect + saved-profile hygiene · 🌐 inbound reachability as options (IPv4 forward · IPv6 · PCP · "
                         "Tor onion · I2P · ufw) with one-click enable + onion self-test · ⇶ manual peers · 🩺 diagnostics from ping/ip/getent/iw")
-        conn.clicked.connect(self._connections); lrow.addWidget(conn); v.addLayout(lrow)
+        conn.clicked.connect(self._connections); lrow.addWidget(conn)
+        pl = QtWidgets.QPushButton("🕸 Peers · load…"); pl.setObjectName("secondary")
+        pl.setToolTip("peer-count dial (🪶 8+blocksonly · 🐢 16 · ⚖ 64 · 🚀 128 · 🔥 256 · custom) + measured network use over "
+                      "time per setting — read the optimal setting off the evidence")
+        pl.clicked.connect(lambda: self._connections("🕸")); lrow.addWidget(pl); v.addLayout(lrow)
+        self.peers_line = QtWidgets.QLabel("🕸 peers — …"); self.peers_line.setWordWrap(True)
+        self.peers_line.setStyleSheet("font-family:'DejaVu Sans Mono',monospace;color:#d6e3ef"); v.addWidget(self.peers_line)
+        QtCore.QTimer.singleShot(2500, self._peers_line_refresh); self._pl_t = QtCore.QTimer(self)
+        self._pl_t.timeout.connect(self._peers_line_refresh); self._pl_t.start(60000)
         # ---- forensic toolkit ----
         self.netmap_link = None                      # wired by Main → jump-to-Net-Map
         v.addWidget(self._geo_panel())
@@ -7381,7 +7389,7 @@ class IceTab(QtWidgets.QWidget):
         except Exception as e:
             self.rlabel.setText(f"rfkill failed: {e}")
         QtCore.QTimer.singleShot(1200, self.refresh)
-    def _connections(self):
+    def _connections(self, page=None):
         try:
             from ice_connections import ConnectionsDialog
         except Exception as e:
@@ -7390,7 +7398,23 @@ class IceTab(QtWidgets.QWidget):
         if dlg is None or not dlg.isVisible():
             fmt = {"fmt_bytes": fmt_bytes, "fmt_rate": fmt_rate, "fmt_bits": fmt_bits, "fmt_secs": fmt_secs, "fmt_temp": fmt_temp}
             self._conn_dlg = dlg = ConnectionsDialog(self, spawn_fn=spawn_fn, fmt=fmt)
-        dlg.show(); dlg.raise_(); dlg.activateWindow()
+        if page: dlg.open_page(page)
+        else: dlg.show(); dlg.raise_(); dlg.activateWindow()
+    def _peers_line_refresh(self):
+        """One honest line under the buttons: configured peers · live peers · 24 h average use."""
+        if not anim_on(self): return
+        def work():
+            from services import netuse as NU
+            now = NU.setting_now(); sm = NU.summarize(NU.load(24)); return now, sm
+        def done(res):
+            now, sm = res
+            fr = lambda b: fmt_rate(int(b)) if b is not None else "—"
+            prof = now.get("profile")
+            self.peers_line.setText(f"🕸 peers: maxconnections {now['maxconn']}" + (f" ({prof})" if prof else "")
+                                    + (" + blocksonly" if now["blocksonly"] else "") + (" · ↻ restart pending" if now["pending"] else "")
+                                    + f" · 24 h avg ▼{fr(sm['avgIn'])} ▲{fr(sm['avgOut'])}"
+                                    + (f" · avg {sm['avgPeers']:.0f} peers" if sm["avgPeers"] is not None else "") + f" · {sm['samples']} samples")
+        spawn_fn(work, done, lambda e: self.peers_line.setText(f"🕸 peers — {e}"))
     def _launch(self):
         import shutil as _sh
         if not os.path.exists(self.ICE_APP):
@@ -8725,6 +8749,7 @@ class Main(QtWidgets.QMainWindow):
         # banner diagnostics: live peer count (cheap, warm-cached getnetworkinfo)
         def _bp(ni, _s):
             c, o, i = ni.get("connections"), ni.get("connections_out"), ni.get("connections_in")
+            if c is not None and not _s: self._peer_counts = (c, o, i, time.time())   # for the .history net sample
             if c is not None:
                 self.titlebar.set_diag(peers=f"{c} peers" + (f" ({o}↑ {i}↓)" if o is not None and i is not None else "") + (" (cached)" if _s else ""))
         spawn("getnetworkinfo", _bp, timeout=8)
@@ -8856,7 +8881,12 @@ class Main(QtWidgets.QMainWindow):
         if time.time() - self._nt_hist_ts > 60 and bin_ is not None:
             self._nt_hist_ts = time.time()
             from services import history_service as H
+            pc = getattr(self, "_peer_counts", None); pc = pc if pc and time.time() - pc[3] < 120 else None
+            try:
+                from services import netuse as NU; mc = NU.setting_now()["maxconn"]
+            except Exception: mc = None
             H.append("net", inBps=bin_, outBps=bout, totalInB=rin, totalOutB=rout, uptimeS=up,
+                     peersIn=(pc[2] if pc else None), peersOut=(pc[1] if pc else None), maxConn=mc,    # 🕸 Peers · load correlation
                      linkRxBps=ses.get("rx_bps"), linkTxBps=ses.get("tx_bps"), linkSessionS=ses.get("uptime_s"),
                      linkRxB=ses.get("rx_B"), linkTxB=ses.get("tx_B"), phyRxMbps=ses.get("rx_mbps"), signalDbm=ses.get("signal_dbm"))
             spawn_fn(lambda: fetch_json("/api/netactivity?n=30"), self._hist_events)
