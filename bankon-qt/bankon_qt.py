@@ -178,6 +178,42 @@ def anim_on(w):
         return w.isVisible()
 
 
+# ---- ANIMATION GOVERNOR -------------------------------------------------------------------
+# Every decorative repaint timer (globe spin, mesh shimmer, packet comets, index spinner) is
+# created through anim_timer() so ONE knob can slow them all. Software rendering on the HD 3000
+# means each frame is pure CPU: on 2026-12-04 the Qt main thread alone sat at 67-88 % of a core
+# with the kernel idle-injecting on every core to hold 94 °C — the node itself was at 20 %.
+# Base rates are ~10-12 fps (enough for a motion cue, half the heat of 20-25 fps), and the
+# factor stretches them further when the host is hot or the app is not the active window.
+_ANIM_TIMERS = []                         # [(QTimer, base_ms)]
+ANIM = {"factor": 1.0, "temp": None, "active": True}
+ANIM_WARM_C, ANIM_HOT_C = 90, 95          # ×2 at WARM, ×8 (≈1 fps) at HOT — see Main._sys
+
+def anim_timer(owner, slot, base_ms):
+    """A repeating animation timer registered with the governor (interval = base × factor)."""
+    t = QtCore.QTimer(owner); t.timeout.connect(slot); t.start(int(base_ms * ANIM["factor"]))
+    _ANIM_TIMERS.append((t, base_ms)); return t
+
+def anim_retune(temp=None, active=None):
+    """Recompute the global factor from the hottest zone / app focus and re-interval every
+    registered timer. Called from Main._sys (5 s host poll) and applicationStateChanged."""
+    if temp is not None: ANIM["temp"] = temp
+    if active is not None: ANIM["active"] = bool(active)
+    f, t = 1.0, ANIM["temp"]
+    if t is not None:
+        if t >= ANIM_HOT_C:    f = 8.0
+        elif t >= ANIM_WARM_C: f = 2.0
+    if not ANIM["active"]:     f = max(f, 4.0)      # another window has focus: barely move
+    if f == ANIM["factor"]: return f
+    ANIM["factor"] = f
+    dead = []
+    for i, (tm, base) in enumerate(_ANIM_TIMERS):
+        try: tm.setInterval(int(base * f))
+        except RuntimeError: dead.append(i)         # owner widget already deleted
+    for i in reversed(dead): _ANIM_TIMERS.pop(i)
+    return f
+
+
 def goto_tab(widget, attr):
     """Cross-link between tabs: jump the main window to the tab held in Main.<attr>."""
     try:
@@ -1420,7 +1456,7 @@ class IndexesTab(QtWidgets.QWidget):
         # live like the blocks: tick every 3s while this tab is visible
         self._lt = QtCore.QTimer(self); self._lt.timeout.connect(self._tick); self._lt.start(3000)
         # spinner: animates ONLY while the index is actually advancing (a block indexed recently)
-        self._spin_t = QtCore.QTimer(self); self._spin_t.timeout.connect(self._spin_tick); self._spin_t.start(110)
+        self._spin_t = anim_timer(self, self._spin_tick, 200)
         # THROB: pulsing electric-blue glow = depth (forward/back) — runs only while indexing
         self._throb = QtWidgets.QGraphicsDropShadowEffect(self); self._throb.setColor(QtGui.QColor("#00BFFF"))
         self._throb.setOffset(0, 0); self._throb.setBlurRadius(4); self.crunch.setGraphicsEffect(self._throb)
@@ -2131,7 +2167,7 @@ class NetworkMapTab(QtWidgets.QWidget):
         self._anim = []          # overlay scene-items (re-drawn each pulse tick)
         self._sel = None         # currently-selected peer dict
         self._phase = 0.0
-        self._atimer = QtCore.QTimer(self); self._atimer.timeout.connect(self._pulse); self._atimer.start(60)
+        self._atimer = anim_timer(self, self._pulse, 120)   # was 60 ms; increments below doubled
     def _toggle_layout(self):
         self._layout = "pyramid" if getattr(self, "_layout", "radial") == "radial" else "radial"
         self.layoutbtn.setText("◉ Radial" if self._layout == "pyramid" else "▲ Pyramid")
@@ -2402,14 +2438,14 @@ class NetworkMapTab(QtWidgets.QWidget):
                 _dragging = bool(QtWidgets.QApplication.mouseButtons() & QtCore.Qt.LeftButton) \
                     and self.view.underMouse()
                 if not _dragging:
-                    self._cloud_rot = getattr(self, "_cloud_rot", 0.0) + 0.010
+                    self._cloud_rot = getattr(self, "_cloud_rot", 0.0) + 0.020
                 self._layout_cloud()
             # PACKET FLOW in the 3D view too — along the one REAL link (us ↔ the explored peer),
             # driven by that peer's live measured B/s. orange = data INTO the ₿ANKON node
             # (peer→us), green = data OUT (us→peer). Gossip-cluster lines carry no dots: honest.
             ax, ay = getattr(self, "_explore_anchor", (None, None))
             if ax is not None:
-                self._phase += 0.05
+                self._phase += 0.10
                 ri, ro = self._rates.get((self._explore or {}).get("addr") or "", (0.0, 0.0))
                 pin, pout = self._flow_frac(ri), self._flow_frac(ro)
                 ORANGE = QtGui.QColor("#F7931A"); GREEN = QtGui.QColor("#16C784")
@@ -2435,7 +2471,7 @@ class NetworkMapTab(QtWidgets.QWidget):
                         pass                                     # scene rebuilt under us
             return
         if not self._links and not self._sel: return
-        self._phase += 0.05                                        # unbounded so per-link speeds stay smooth
+        self._phase += 0.10                                        # unbounded so per-link speeds stay smooth
         import math
         ORANGE = QtGui.QColor("#F7931A"); GREEN = QtGui.QColor("#16C784")
         # Packets = ACTUAL traffic measured between the last two peer polls (B/s deltas).
@@ -2849,15 +2885,21 @@ class GlobeWidget(QtWidgets.QWidget):
         self._tex = earth_texture()            # real Blue Marble (numpy HxWx3) or None → vector fallback
         self._th, self._tw = (self._tex.shape[0], self._tex.shape[1]) if self._tex is not None else (0, 0)
         self._mkey = None                      # cache key for the spin-independent projection map
-        self._t = QtCore.QTimer(self); self._t.timeout.connect(self._tick); self._t.start(40)  # ~25 fps
+        self._t = anim_timer(self, self._tick, 80)  # ~12 fps base (was 25); governor may stretch it
     def _tick(self):
-        if not anim_on(self): return           # THERMAL: no 25 fps spin while hidden/minimized
+        if not anim_on(self): return           # THERMAL: no spin repaint while hidden/minimized
+        moving = False
         if self._drag is None:                 # auto-spin + inertia only when not hand-dragging
-            self.spin = (self.spin + self.auto + self._vel) % 360
-            self._vel *= 0.92
-            if abs(self._vel) < 0.01: self._vel = 0.0
-        self._fphase += 0.03                   # packet flow keeps moving even when spin is held
-        self.update()
+            if self.auto or self._vel:
+                self.spin = (self.spin + 2 * (self.auto + self._vel)) % 360   # ×2: half the frames
+                self._vel *= 0.85
+                if abs(self._vel) < 0.01: self._vel = 0.0
+                moving = True
+        # packet comets only exist when a peer arc carries measured bytes — a still globe with
+        # idle peers is NOT repainted (a full textured-sphere paint per frame is the heat)
+        if any((p.get("pin", 0.0) > 0 or p.get("pout", 0.0) > 0) for p in self._peers):
+            self._fphase += 0.06; moving = True
+        if moving: self.update()
     # --- interaction (learned from QGlobe / Qt_Globe_Engine / Marble): grab to rotate,
     #     wheel to zoom, inertial fling on release; pure-QPainter so it works software-rendered ---
     def mousePressEvent(self, e):
@@ -2872,7 +2914,8 @@ class GlobeWidget(QtWidgets.QWidget):
             for (hx, hy, hr, pk) in self._hits:
                 if (p.x() - hx) ** 2 + (p.y() - hy) ** 2 <= (hr + 5) ** 2:
                     hit = pk; break
-            self._hover_pk = hit
+            if hit is not self._hover_pk:          # still globe: repaint only when the hover ring moves
+                self._hover_pk = hit; self.update()
             if hit and hit.get("tip"):
                 QtWidgets.QToolTip.showText(e.globalPosition().toPoint(), hit["tip"], self)
             elif not hit:
@@ -3615,7 +3658,7 @@ class GeoMapTab(QtWidgets.QWidget):
         self._flows = []         # [(arc points [(x,y)…] node→peer, pin, pout)]
         self._fanim = []         # overlay dot items, rebuilt each pulse
         self._fphase = 0.0
-        self._ftimer = QtCore.QTimer(self); self._ftimer.timeout.connect(self._flow_pulse); self._ftimer.start(80)
+        self._ftimer = anim_timer(self, self._flow_pulse, 160)   # was 80 ms; increment doubled
         cities_ensure_full()      # complete GeoNames city list loads in the background (lazy, ~1s)
         # DNS-named peers (addnode'd seed hostnames ride getpeerinfo.addr verbatim) resolve
         # here once per session so they can be plotted — labeled approximate, never implied exact
@@ -4077,7 +4120,7 @@ class GeoMapTab(QtWidgets.QWidget):
         self._fanim = []
         if not self._flows:
             return
-        self._fphase += 0.04
+        self._fphase += 0.08
         # COMETS, not plain dots: the head rides the arc, a fading tail is laid along the
         # arc's own trailing samples — so the trail bends with the great circle and always
         # points against the direction of travel. Link QUALITY (ping) sets brightness.
@@ -4523,10 +4566,10 @@ class MeshPanel(QtWidgets.QWidget):
         self.setMinimumHeight(180)                                         # shrunk from 300
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self._phase = 0.0; self._series = []; self._headline = "—"; self._sub = ""
-        self._t = QtCore.QTimer(self); self._t.timeout.connect(self._tick); self._t.start(50)  # shimmer ~20 fps
+        self._t = anim_timer(self, self._tick, 100)  # shimmer ~10 fps base (was 20)
     def _tick(self):
-        if not anim_on(self): return           # THERMAL: no 20 fps shimmer while hidden/minimized
-        self._phase = (self._phase + 0.010) % 1.0; self.update()
+        if not anim_on(self): return           # THERMAL: no shimmer repaint while hidden/minimized
+        self._phase = (self._phase + 0.020) % 1.0; self.update()
     def set_series(self, vals): self._series = vals or []; self.update()
     def set_headline(self, h, sub=""): self._headline = h; self._sub = sub; self.update()
     def paintEvent(self, e):
@@ -8703,9 +8746,13 @@ class Main(QtWidgets.QMainWindow):
             _usedk = d["memTotalKiB"] - d["memAvailKiB"]
             parts.append(f"mem {pct18(_usedk, d['memTotalKiB'])} ({fmt_bytes(_usedk * 1024)})")   # exact: /proc/meminfo kB
         elif mem is not None: parts.append(f"mem {mem}%")
+        af = anim_retune(temp=t)                           # governor: slow every animation when hot
+        if af > 1: parts.append(f"🎞 anim ÷{af:g}")
         self.sys_lbl.setText("  " + " · ".join(parts))
         self.sys_lbl.setToolTip(f"Host — cpu/mem from the Console (/api/system); temperature read locally from "
-                                f"/sys/class/thermal, hottest zone = {d.get('tempLabel') or '?'}, one sampler for every surface.")
+                                f"/sys/class/thermal, hottest zone = {d.get('tempLabel') or '?'}, one sampler for every surface."
+                                f"\nAnimation governor: ×{af:g} (÷2 at {ANIM_WARM_C}°C, ÷8 at {ANIM_HOT_C}°C, ÷4 when "
+                                f"another window has focus) — software rendering makes every frame CPU heat.")
         self.sys_lbl.setStyleSheet(f"color:{col}; font-weight:{weight}; " + CHIP)
         if t is not None: self.titlebar.set_diag(temp=fmt_temp(t))
         # thermal protection: at/above the chosen temp, pause the pruned node to cool down
@@ -8859,4 +8906,6 @@ if __name__ == "__main__":
     app.setFont(QtGui.QFont("DejaVu Sans", 10))          # crisp verified-installed face (no Inter/JetBrains on host)
     app.setStyleSheet(QSS)
     app.aboutToQuit.connect(shutdown_workers)   # wait for live threads → clean exit
+    app.applicationStateChanged.connect(                      # unfocused → animations at ¼ rate
+        lambda st: anim_retune(active=(st == QtCore.Qt.ApplicationActive)))
     w = Main(); w.show(); sys.exit(app.exec())

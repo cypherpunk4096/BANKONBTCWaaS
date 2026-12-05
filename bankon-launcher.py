@@ -2,6 +2,8 @@
 # ₿ANKON Launcher — a one-button GTK3 window to START / stop the ₿ANKON ₿TC WaaS UI.
 # No terminal, no sudo. Press the big button.
 import os
+import sys
+import json
 import shutil
 import signal
 import subprocess
@@ -28,6 +30,8 @@ scale.logfx slider { background-color: #e8edf3; border: 2px solid #F7931A; borde
   box-shadow: 0 2px 5px rgba(0,0,0,0.6), inset 0 1px 1px rgba(255,255,255,0.6); }
 scale.logfx slider:hover { background-color: #ffffff; }
 scale.logfx value { color: #F7931A; font-weight: 800; }
+scale.res marks label, scale.res mark label { color: #8fb8d8; font-size: 12px; }
+scale.res mark indicator { color: #14405c; }
 button.logmini { border-radius: 8px; padding: 1px 8px; font-size: 11px;
   background-image: none; background-color: #10161f; color: #8fb8d8; border: 1px solid #14405c;
   box-shadow: 0 1px 3px rgba(0,0,0,0.5); }
@@ -219,6 +223,31 @@ class Launcher:
         self.fxrow.pack_start(Gtk.Label(label="🔆"), False, False, 0)
         box.pack_start(self.fxrow, False, False, 0)
 
+        # ⚙ CORE RESOURCES — one dial for how much of this machine ₿itcoin Core may use.
+        # Live at once (no restart): CPU cores, CPU quota, network pause at ⏸. Written to
+        # bitcoin.conf for the next restart: dbcache, par, peers, mempool, RPC threads.
+        # Backend: bankon-core-resources.py (shared with I.C.E.'s autonomous backoff).
+        self.resrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.resrow.pack_start(Gtk.Label(label="⛓⚙"), False, False, 0)
+        self.res = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 4, 1)
+        self.res.set_draw_value(False); self.res.set_round_digits(0)
+        for i, m in enumerate(("⏸", "🐢", "⚖", "🚀", "🔥")):
+            self.res.add_mark(i, Gtk.PositionType.BOTTOM, m)
+        self.res.get_style_context().add_class("logfx"); self.res.get_style_context().add_class("res")
+        self.res.set_tooltip_text("₿itcoin Core resources — ⏸ pause · 🐢 quiet · ⚖ balanced · 🚀 normal · 🔥 full (your own bitcoin.conf)\n"
+                                  "Live at once: CPU cores, CPU quota, network pause.\n"
+                                  "Written to bitcoin.conf for the next restart: dbcache, par, peers, mempool, RPC threads — press ↻ apply.")
+        self.res.connect("value-changed", self._on_res)
+        self.resrow.pack_start(self.res, True, True, 0)
+        self.res_lbl = Gtk.Label(label="…"); self.res_lbl.set_xalign(0)
+        self.resrow.pack_start(self.res_lbl, False, False, 0)
+        self.res_apply = Gtk.Button(label="↻ apply")
+        self.res_apply.get_style_context().add_class("logmini")
+        self.res_apply.set_tooltip_text("Restart ₿itcoin Core now so the bitcoin.conf levers take effect")
+        self.res_apply.connect("clicked", self._on_res_apply)
+        self.resrow.pack_start(self.res_apply, False, False, 0)
+        box.pack_start(self.resrow, False, False, 0)
+
         # DOCK / CALL — window choreography between the ₿UTTON and the Overview
         self.wmrow = Gtk.Box(spacing=6)
         dk = Gtk.Button(label="⚓ DOCK")
@@ -259,6 +288,8 @@ class Launcher:
 
         w.show_all()
         self._apply_logfx(self.logfx)          # pin the dark log background from launch
+        self._res_load()                       # read the resource dial's state (hides ↻ apply unless pending)
+        GLib.timeout_add_seconds(30, self._res_load)
         self._set_view("m")                    # desktop is the launch view
         self.refresh()
         GLib.timeout_add(1500, self.refresh)
@@ -325,6 +356,79 @@ class Launcher:
                 v._fxprov = prov
             try: prov.load_from_data(css)
             except Exception: pass
+    # ── ⚙ core resources dial ─────────────────────────────────────────────────────────────
+    RES_TOOL = os.path.expanduser("~/bankon-tools/bankon-core-resources.py")
+    RES_NAMES = ("⏸ pause", "🐢 quiet", "⚖ balanced", "🚀 normal", "🔥 full")
+
+    def _res_run(self, *args, done=None):
+        """Run the resources tool off the UI thread; hand its JSON to done() on the UI thread."""
+        import threading
+        def work():
+            try:
+                out = subprocess.run([sys.executable, self.RES_TOOL, *args],
+                                     capture_output=True, text=True, timeout=700).stdout
+                d = json.loads(out or "{}")
+            except Exception as e:
+                d = {"error": str(e)}
+            if done:
+                GLib.idle_add(done, d)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _res_load(self):
+        self._res_run("get", done=self._res_show)
+        return True                                       # keep the periodic refresh alive
+
+    def _res_show(self, d):
+        esc = GLib.markup_escape_text
+        if "error" in d:
+            self.res_lbl.set_markup(f"<span foreground='#f85149' size='small'>resources: {esc(d['error'])}</span>")
+            return False
+        lvl = int(d.get("level", 4))
+        self._res_sync = True
+        try: self.res.set_value(lvl)
+        finally: self._res_sync = False
+        bits = [self.RES_NAMES[lvl]]
+        if d.get("running") and d.get("affinity"): bits.append(f"cores {d['affinity']}")
+        q = (d.get("unit") or {}).get("CPUQuotaPerSecUSec")
+        if q and q != "infinity": bits.append(f"cpu {q}")
+        pend = bool(d.get("pending_restart"))
+        if pend: bits.append("↻ restart to apply conf")
+        self.res_lbl.set_markup(f"<span foreground='{'#F7931A' if pend else '#8fb8d8'}' size='small'>{esc(' · '.join(bits))}</span>")
+        self.res_apply.set_visible(pend)
+        return False
+
+    def _on_res(self, scale):
+        if getattr(self, "_res_sync", False):
+            return
+        lvl = int(round(scale.get_value()))
+        if getattr(self, "_res_tid", None):                # debounce: apply once the knob settles
+            GLib.source_remove(self._res_tid)
+        self._res_tid = GLib.timeout_add(500, self._res_commit, lvl)
+
+    def _res_commit(self, lvl):
+        self._res_tid = None
+        self.res_lbl.set_markup(f"<span foreground='#8fb8d8' size='small'>applying {GLib.markup_escape_text(self.RES_NAMES[lvl])}…</span>")
+        # show the result in the caption for a moment, then fall back to the live state
+        self._res_run("set", str(lvl), done=lambda d: (self._res_show_set(d),
+                                                       GLib.timeout_add(4000, lambda: self._res_load() and False)) and False)
+        return False
+
+    def _res_show_set(self, d):
+        if "error" in d:
+            return self._res_show(d)
+        parts = [f"{d.get('icon', '')} {d.get('name', '')}".strip()]
+        if d.get("cores"): parts.append(f"{d['cores']} core{'s' if d['cores'] != 1 else ''} live")
+        if d.get("cpu_quota") and d["cpu_quota"] != "unavailable": parts.append(f"quota {d['cpu_quota']}")
+        if d.get("network"): parts.append(f"net {d['network']}")
+        if d.get("conf"): parts.append(d["conf"])
+        self.res_lbl.set_markup(f"<span foreground='#F7931A' size='small'>{GLib.markup_escape_text(' · '.join(parts))}</span>")
+        return False
+
+    def _on_res_apply(self, _b):
+        self.status.set_text("⚙ restarting ₿itcoin Core to apply the resource levers (graceful stop can take a minute)…")
+        self.corelogx.set_expanded(True)
+        self._res_run("restart", done=lambda d: (self.status.set_text("⚙ " + str(d.get("restart", d))), self._res_load()) and False)
+
     def _log_expander(self, label):
         x = Gtk.Expander()
         x.set_label(label)
@@ -403,6 +507,7 @@ class Launcher:
         for c in self.VIEW_CLASSES:
             wctx.remove_class(c)
         wctx.add_class("view-" + typo)
+        self.res_lbl.set_visible(typo != "s")          # mobile: the dial stays, its caption steps aside
         k = min(2.5, max(0.7, mh / 1080.0))           # TV scale: 1080p = 1.0, 4K = 2.0, 768-px laptop 0.7
         self._start_h = {"s": 64, "m": 56, "l": int(100 * k)}[typo]
         self.start.set_size_request(-1, self._start_h)

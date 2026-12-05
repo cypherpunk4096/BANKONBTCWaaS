@@ -100,3 +100,36 @@ BANKON_WEBHOOKS="https://you.example/hook" node bankon-waas/events.mjs
 ```
 Polls for new blocks and per-wallet transactions, POSTs JSON events. ZMQ is the
 low-latency upgrade (enable `-zmqpubhashblock` and swap the poll for a subscriber).
+
+## ⚙ Core resource dial (launcher slider · I.C.E. · CLI)
+
+One dial decides how much of this machine ₿itcoin Core may use. It lives on the launcher as a
+five-stop slider under the log-opacity slider, and the same backend is what I.C.E. turns when it
+backs the node off for heat.
+
+| stop | name | live, at once | written to `bitcoin.conf`, applied on restart |
+|---|---|---|---|
+| ⏸ | pause | 1 core · CPU 25 % · **network paused** | dbcache 300 · par 1 · 8 peers · mempool 50 MB · upload 20 MB/day · 4 RPC threads |
+| 🐢 | quiet | 1 core · CPU 40 % | dbcache 450 · par 1 · 16 peers · mempool 100 MB · upload 200 MB/day |
+| ⚖ | balanced | 2 cores · CPU 60 % | dbcache 1024 · par 2 · 40 peers · 8 RPC threads |
+| 🚀 | normal | 3 cores · CPU 85 % | dbcache 2048 · par 3 · 80 peers · 16 RPC threads |
+| 🔥 | full | all cores · no cap | **your own values** — the block is removed and the originals restored verbatim |
+
+- **Live levers** need no restart and no root: CPU affinity (`taskset` over every bitcoind thread),
+  `CPUQuota` on the user unit, and `setnetworkactive` at ⏸. The CPU quota needs the `cpu` cgroup
+  controller delegated to your user slice, which Ubuntu does not do by default. One-time, as root:
+  `pkexec ~/bankon-tools/bankon-core-resources.py enable-cgroup` (writes a `user@.service` drop-in
+  so it survives reboots). Until then the dial shows `quota n/a` and relies on affinity.
+- **Conf levers** are a managed block at the end of `bitcoin.conf`. ₿itcoin Core takes the *first*
+  value of a repeated option, so your originals are moved into `# bankon-core-resources moved:`
+  comments and put back when you slide to 🔥. `MemoryHigh` on the unit follows the dbcache.
+  The launcher shows `↻ restart to apply conf` and an **↻ apply** button that restarts the node.
+- **CLI:** `bankon-core-resources.py get | set N [--live-only] [--restart] | restart | enable-cgroup`.
+  State: `~/.config/bankon/core-resources.json` (level, the original conf values, pending restart).
+- **I.C.E.** only ever uses `--live-only`: autonomous backoff never rewrites `bitcoin.conf`.
+
+Why this exists (2026-12-04): the console was spawning `grep UpdateTip debug.log | tail -1` on
+every poll against a 7 GB log on a USB disk; 4,600 greps piled up in disk-wait, the load average
+hit 4,600, the CPU sat at 95 °C under the kernel's idle injector and the node fell 230 blocks
+behind. Every console log read is now a bounded in-process tail (`lastLogLines`, ≤ 32 MB), and
+this dial is the operator's lever when the machine itself is the bottleneck.

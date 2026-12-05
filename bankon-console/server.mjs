@@ -296,7 +296,7 @@ app.post('/api/rpc', async (req, res) => {
 });
 
 // Batched overview — fewer round-trips for the dashboard's basic view.
-app.get('/api/overview', (req, res) => {
+app.get('/api/overview', async (req, res) => {
   const node = req.query.node || 'full';
   const out = {}, stale = {}; let asOf = 0;
   // NON-BLOCKING: serve whatever's cached INSTANTLY and trigger a debounced background refresh.
@@ -315,8 +315,7 @@ app.get('/api/overview', (req, res) => {
   // height/progress from debug.log so the browser Overview shows live sync data like the Qt does.
   if (!out.chain) {
     try {
-      const line = execSync(`grep -a UpdateTip ${DEBUG_LOG} 2>/dev/null | tail -1`,
-        { timeout: 4000, maxBuffer: 1 << 20 }).toString();
+      const line = (await lastLogLines(UPDATETIP_RE, 1))[0] || '';
       const h = /height=(\d+)/.exec(line), pr = /progress=([0-9.]+)/.exec(line);
       if (h) out.chain = { blocks: +h[1], headers: +h[1], verificationprogress: pr ? +pr[1] : null,
         initialblockdownload: (pr ? +pr[1] : 0) < 0.9999, _fromLog: true };
@@ -330,6 +329,44 @@ const BTC_BIN = process.env.BANKON_BTC_BIN || `${homedir()}/bitcoin-31.0/bin`;
 const BTC_DATADIR = process.env.BANKON_BTC_DATADIR || `${homedir()}/.bitcoin`;
 const NODE_CONTROL = process.env.BANKON_NODE_CONTROL !== '0';   // default ON (localhost)
 const DEBUG_LOG = `${BTC_DATADIR}/debug.log`;
+// debug.log is multi-GB on a slow external disk. NEVER scan it whole: on 2026-12-04 the console's
+// `grep UpdateTip debug.log | tail -1` (spawned on every poll) piled up 4,600 orphaned greps in
+// D-state, saturated the drive and starved bitcoind itself. Every log read below is a BOUNDED tail,
+// read backwards in-process (no child processes), cached and single-flight.
+const LOG_TAIL_CAP = 32 << 20;                     // never look further back than this (≈6 h of debug=net)
+const LOG_SH_TAIL = `tail -c ${LOG_TAIL_CAP}`;     // for the shell-based diagnostics below
+async function logTailText(bytes = 4 << 20) {
+  let fh;
+  try {
+    fh = await fsp.open(DEBUG_LOG, 'r');
+    const { size } = await fh.stat();
+    const n = Math.min(bytes, size), buf = Buffer.alloc(n);
+    await fh.read(buf, 0, n, size - n);
+    return buf.toString('utf8');
+  } catch { return ''; } finally { try { await fh?.close(); } catch {} }
+}
+const LOGQ = new Map();
+// Last `n` lines matching `re` (non-global regex), searching backwards in growing windows up to
+// LOG_TAIL_CAP. Results are cached `ttl` ms and concurrent callers share one read.
+function lastLogLines(re, n = 1, ttl = 3000) {
+  const k = re.source + '|' + n, c = LOGQ.get(k);
+  if (c && c.p) return c.p;
+  if (c && Date.now() - c.ts < ttl) return Promise.resolve(c.lines);
+  const p = (async () => {
+    let hits = [];
+    for (let bytes = 2 << 20; ; bytes *= 4) {
+      const lines = (await logTailText(bytes)).split('\n');
+      lines.shift();                                   // first line is usually partial
+      hits = lines.filter(l => re.test(l));
+      if (hits.length >= n || bytes >= LOG_TAIL_CAP) break;
+    }
+    return hits.slice(-n);
+  })();
+  LOGQ.set(k, { p });
+  p.then(lines => LOGQ.set(k, { lines, ts: Date.now() }), () => LOGQ.delete(k));
+  return p;
+}
+const UPDATETIP_RE = /UpdateTip/;
 
 // Fast health probe — recognizes a running node on the standard port and reports
 // state: running | booting (warmup) | busy (validating, RPC lock) | down.
@@ -375,8 +412,8 @@ app.get('/api/log/search', (req, res) => {
   const mode = req.query.regex === '1' ? '-E' : '-F';
   const ci = req.query.cs === '1' ? '' : '-i';
   execFile('bash', ['-c',
-    `c=$(grep -a ${mode} ${ci} -c -- "$1" "$2" 2>/dev/null); grep -a ${mode} ${ci} -- "$1" "$2" 2>/dev/null | tail -n ${n}; echo "::bankon-count=$c"`,
-    'bash', q, DEBUG_LOG], { timeout: 20000, maxBuffer: 16 << 20 }, (err, out) => {
+    `c=$(tail -c 268435456 -- "$2" | grep -a ${mode} ${ci} -c -- "$1" 2>/dev/null); tail -c 268435456 -- "$2" | grep -a ${mode} ${ci} -- "$1" 2>/dev/null | tail -n ${n}; echo "::bankon-count=$c"`,
+    'bash', q, DEBUG_LOG], { timeout: 20000, killSignal: 'SIGKILL', maxBuffer: 16 << 20 }, (err, out) => {
       if (err) return res.json({ ok: false, error: String(err.message) });
       const lines = (out || '').split('\n');
       let total = 0;
@@ -384,7 +421,7 @@ app.get('/api/log/search', (req, res) => {
         const t = lines.pop();
         const m = /^::bankon-count=(\d+)/.exec(t); if (m) total = +m[1];
       }
-      res.json({ ok: true, query: q, regex: mode === '-E', total, shown: lines.length, lines });
+      res.json({ ok: true, query: q, regex: mode === '-E', total, shown: lines.length, lines, searchedBytes: 268435456 });
     });
 });
 // Export the last N lines as a downloadable file — streamed, so a big tail never buffers in RAM.
@@ -535,8 +572,7 @@ app.get('/api/recentblocks', async (req, res) => {
   const n = Math.max(1, Math.min(Number(req.query.n) || 50, RECENT_MAX));
   const priorNtx = new Map(RECENT_BLOCKS.map(b => [b.height, b.nTx]));   // any earlier burst results
   let out = '';
-  try { out = execSync(`grep -a UpdateTip ${DEBUG_LOG} 2>/dev/null | tail -${n}`,
-                       { timeout: 6000, maxBuffer: 1 << 22 }).toString(); } catch { /* log unreadable */ }
+  try { out = (await lastLogLines(UPDATETIP_RE, n)).join('\n'); } catch { /* log unreadable */ }
   const blocks = [];
   for (const line of out.trim().split('\n')) {
     if (!line) continue;
@@ -593,10 +629,8 @@ app.get('/api/oracle', (req, res) => {
 // Actual sync from debug.log — the node writes UpdateTip with the real height +
 // verificationprogress on every block, with NO RPC/cs_main needed. So this is the
 // reliable live sync source even while RPC is saturated by validation.
-app.get('/api/synctip', (req, res) => {
-  execFile('bash', ['-c', `grep -a UpdateTip ${DEBUG_LOG} 2>/dev/null | tail -1`],
-    { timeout: 6000, maxBuffer: 1 << 20 }, (err, out) => {
-      const line = (out || '').trim();
+app.get('/api/synctip', async (req, res) => {
+  { const line = ((await lastLogLines(UPDATETIP_RE, 1))[0] || '').trim();
       const g = re => { const m = re.exec(line); return m ? m[1] : null; };
       res.json({ ok: !!line,
         height: g(/height=(\d+)/) ? +g(/height=(\d+)/) : null,
@@ -604,7 +638,7 @@ app.get('/api/synctip', (req, res) => {
         tx: g(/ tx=(\d+)/) ? +g(/ tx=(\d+)/) : null,        // cumulative tx count — delta = "crunching" load
         cache: g(/cache=([0-9.]+\w+)/),                     // coin cache size the node is chewing
         blockDate: g(/date='([^']+)'/), logTime: g(/^(\S+)/), raw: line });
-    });
+  }
 });
 
 // Bitcoin-Core monitor — ON/OFF + connecting/feeding, derived from NON-RPC signals (TCP port +
@@ -627,8 +661,7 @@ app.get('/api/coremon', async (req, res) => {
   const up = await portOpen(port);
   let height = null, logAgeSec = null;
   try {
-    const line = execSync(`grep -a UpdateTip ${DEBUG_LOG} 2>/dev/null | tail -1`,
-      { timeout: 4000, maxBuffer: 1 << 20 }).toString().trim();
+    const line = ((await lastLogLines(UPDATETIP_RE, 1))[0] || '').trim();
     const hm = /height=(\d+)/.exec(line); if (hm) height = +hm[1];
     const tm = /^(\S+)/.exec(line);
     if (tm) { const t = Date.parse(tm[1]); if (!Number.isNaN(t)) logAgeSec = Math.round((Date.now() - t) / 1000); }
@@ -679,9 +712,9 @@ app.get('/api/netactivity', async (req, res) => {
     liveOk = true;
   } catch { /* RPC busy — live peer snapshot unavailable, fall back to log-only */ }
   try {
-    const raw = execSync(
-      `grep -aE 'peer connected|connect\\(\\) to|disconnecting|Added connection|accepted connection|AddLocal|Bound to|Adding fixed seeds|addresses from peers.dat|new outbound|socket (send|recv)' ${DEBUG_LOG} 2>/dev/null | tail -${n}`,
-      { timeout: 5000, maxBuffer: 1 << 20 }).toString();
+    const raw = (await lastLogLines(
+      /peer connected|connect\(\) to|disconnecting|Added connection|accepted connection|AddLocal|Bound to|Adding fixed seeds|addresses from peers.dat|new outbound|socket (send|recv)/,
+      n)).join('\n');
     const local = [];
     // classify an address into its network so the UI can tag ipv4 / ipv6 / tor / i2p / cjdns
     const netOf = a => {
@@ -878,15 +911,15 @@ const MONITOR = {
   getinfo:      { label: 'ℹ Node info (-getinfo)',       cmd: `${_CLI} -getinfo` },
   height:       { label: '⛓ Block height',               cmd: `${_CLI} getblockcount` },
   chaininfo:    { label: '⛓ Chain / sync',               cmd: `${_CLI} getblockchaininfo | grep -E 'blocks|headers|verificationprogress|initialblockdownload|size_on_disk'` },
-  synctip:      { label: '📈 Sync tip (from log)',        cmd: `grep -a UpdateTip "${DEBUG_LOG}" | tail -1` },
+  synctip:      { label: '📈 Sync tip (from log)',        cmd: `${LOG_SH_TAIL} "${DEBUG_LOG}" | grep -a UpdateTip | tail -1` },
   recentlog:    { label: '📜 Recent log (20)',            cmd: `tail -20 "${DEBUG_LOG}"` },
   peers:        { label: '🔌 Peer count',                 cmd: `${_CLI} getconnectioncount` },
   peerinfo:     { label: '🔌 Peer list',                  cmd: `${_CLI} getpeerinfo | grep -E '"addr"|"subver"'` },
   netinfo:      { label: '🌐 Network info',               cmd: `${_CLI} getnetworkinfo | grep -E 'version|subversion|connections|relayfee'` },
-  peeractivity: { label: '🔌 Connection activity (log)',  cmd: `grep -aE 'peer connected|connect\\(\\) to|disconnect' "${DEBUG_LOG}" | tail -15` },
-  flood:        { label: '⚠ Work-queue flood (3s)',       cmd: `a=$(grep -ac 'work queue depth exceeded' "${DEBUG_LOG}"); sleep 3; b=$(grep -ac 'work queue depth exceeded' "${DEBUG_LOG}"); echo "+$((b-a)) flood warnings in 3s"` },
+  peeractivity: { label: '🔌 Connection activity (log)',  cmd: `${LOG_SH_TAIL} "${DEBUG_LOG}" | grep -aE 'peer connected|connect\\(\\) to|disconnect' | tail -15` },
+  flood:        { label: '⚠ Work-queue flood (3s)',       cmd: `a=$(tail -c 4194304 "${DEBUG_LOG}" | grep -ac 'work queue depth exceeded'); sleep 3; b=$(tail -c 4194304 "${DEBUG_LOG}" | grep -ac 'work queue depth exceeded'); echo "+$((b-a)) flood warnings in 3s (last 4 MB of log)"` },
   rpcinfo:      { label: '⚡ RPC queue',                  cmd: `${_CLI} getrpcinfo` },
-  errors:       { label: '🩺 Errors / warnings',          cmd: `grep -aiE 'error|warning|corrupt|fatal' "${DEBUG_LOG}" | tail -20` },
+  errors:       { label: '🩺 Errors / warnings',          cmd: `${LOG_SH_TAIL} "${DEBUG_LOG}" | grep -aiE 'error|warning|corrupt|fatal' | tail -20` },
   mempool:      { label: '💧 Mempool',                    cmd: `${_CLI} getmempoolinfo` },
   uptime:       { label: '⏱ Uptime',                     cmd: `${_CLI} uptime` },
   disksize:     { label: '💾 Chain data size',            cmd: `du -sh "${BTC_DATADIR}/blocks" "${BTC_DATADIR}/chainstate" "${BTC_DATADIR}/indexes" 2>/dev/null` },
@@ -897,7 +930,7 @@ app.get('/api/monitor', (req, res) =>
 app.post('/api/monitor', (req, res) => {
   const m = MONITOR[(req.body || {}).cmd];
   if (!m) return res.status(400).json({ ok: false, error: 'unknown command key' });
-  execFile('bash', ['-c', m.cmd], { timeout: 15000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+  execFile('bash', ['-c', `set -o pipefail; ${m.cmd}`], { timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
     const output = ((stdout || '') + (stderr ? '\n' + stderr : '')).trim();
     res.json({ ok: true, key: req.body.cmd, label: m.label, cmd: m.cmd, output: output || (err ? String(err.message) : '(no output)') });
   });

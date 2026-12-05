@@ -38,6 +38,20 @@ ICE caps and holds CPU performance to keep temperature down on a Linux laptop:
 - **Fallback:** on non-pstate systems it writes `scaling_max_freq` instead.
 - **Fan** — reads RPM and, where the platform exposes PWM, can set fan % or return it to auto.
 - Live, colour-coded temperature readout (green < 70 °C · amber ≥ 70 · red ≥ 85).
+- **🤖 Autonomous I.C.E. — a master switch, OFF at every launch** (never persisted). While OFF,
+  I.C.E. only reads and obeys the manual controls. While ON and the CPU is over the thermostat
+  target it climbs an escalation ladder one rung at a time, and climbs back down in reverse once
+  the CPU is ≥ 8 °C under the target for a minute:
+  1. **fan → 100 %** (when PWM is exposed);
+  2. **room hook** — if `/etc/ice-room-hook` is executable it is called `cool <now> <target>`
+     (your HVAC / smart-plug / window fan), at most once a minute, and `ok …` when recovered;
+  3. **CPU performance cap** −5 % per 1.5 s tick down to a 20 % floor (the classic auto-cool);
+  4. **₿itcoin Core backoff** — when the cap is on the floor and the CPU is *still* hot, I.C.E.
+     turns `bankon-tools/bankon-core-resources.py` one level down (🔥→🚀→⚖→🐢→⏸), **live levers
+     only** (cores · CPU quota · network pause); it never rewrites `bitcoin.conf`, one step per
+     minute, and restores the level it found before stepping the cap or the fan back.
+  Flipping the switch OFF hands everything back immediately. See `docs/operations.md` → *Core
+  resource dial* for the levels.
 
 ### B. Network wall (RF kill-switch → AIRGAP)
 ICE gates the machine's radios with `rfkill`, soft-blocking a whole class at a time:
@@ -320,7 +334,8 @@ Make the wall raise itself around danger.
 - **Signing-session hooks** — BANKON tells blackICE when key generation / PSBT signing begins and
   ends; blackICE auto-AIRGAPs for the duration and restores after (opt-in, with a clear indicator).
 - **Thermal auto-cool profiles** — target-temperature control loops (hold ≤ T °C) instead of a
-  static cap; per-workload profiles (idle / IBD / signing).
+  static cap; per-workload profiles (idle / IBD / signing). *(Shipped 2026-12-04 as the 🤖
+  autonomous ladder: fan → room hook → CPU cap → ₿itcoin Core backoff, default OFF.)*
 - **Scheduled & triggered airgap** — time windows, "airgap on lid-close", "airgap on screen-lock".
 - **One-switch "wallet mode"** — RF-dark + thermally-pinned + node P2P quiet, in a single toggle.
 
