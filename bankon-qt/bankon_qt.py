@@ -214,6 +214,188 @@ def anim_retune(temp=None, active=None):
     return f
 
 
+def start_profiler():
+    """Opt-in self-profiler: BANKON_QT_PROFILE=/path → a daemon thread samples the GUI thread's
+    Python stack every 20 ms and rewrites a two-table report (leaf frame · first ₿ANKON frame)
+    every 20 s. Samples caught inside app.exec() are Qt/C++ time (painting, effects, layout)."""
+    path = os.environ.get("BANKON_QT_PROFILE")
+    if not path: return
+    import threading, traceback, collections
+    main_id = threading.main_thread().ident
+    leaf, ours, n = collections.Counter(), collections.Counter(), [0]
+    def run():
+        while True:
+            time.sleep(0.02); n[0] += 1
+            f = sys._current_frames().get(main_id)
+            if f is None: continue
+            fr = traceback.extract_stack(f)
+            l = fr[-1]; leaf[f"{os.path.basename(l.filename)}:{l.lineno} {l.name}"] += 1
+            for x in reversed(fr):
+                if "bankon" in x.filename:
+                    ours[f"{os.path.basename(x.filename)}:{x.lineno} {x.name}"] += 1; break
+            if n[0] % 1000 == 0:
+                tot = n[0]
+                with open(path, "w") as fh:
+                    fh.write(f"samples={tot} ({tot*0.02:.0f}s) — GUI thread, every 20 ms\n\n== leaf frame ==\n")
+                    for k, c in leaf.most_common(25): fh.write(f"{100*c/tot:5.1f}%  {k}\n")
+                    fh.write("\n== first ₿ANKON frame from the top ==\n")
+                    for k, c in ours.most_common(25): fh.write(f"{100*c/tot:5.1f}%  {k}\n")
+    threading.Thread(target=run, daemon=True, name="bankon-profile").start()
+
+
+class AuricFrame(QtWidgets.QWidget):
+    """The window's central widget: paints the electric-blue 'auric' halo in its own margin
+    around the content — concentric rounded strokes whose alpha breathes with `phase`.
+    REPLACES a QGraphicsDropShadowEffect on the whole tab widget whose blurRadius was driven
+    by a 60 fps QPropertyAnimation: that effect re-rendered the ENTIRE window content into an
+    offscreen pixmap and blurred it on every frame (and again on every child repaint) — under
+    software rendering it was the single biggest CPU/heat source in the app. This paints only
+    the margin, on the governed animation clock, and never touches the children."""
+    MARGIN = 13
+    def __init__(self):
+        super().__init__()
+        self._phase = 0.0
+        self.setAttribute(QtCore.Qt.WA_StyledBackground, False)
+        anim_timer(self, self._pulse, 200)         # 5 fps base — a breath, not a strobe
+    def _pulse(self):
+        if not anim_on(self): return
+        self._phase = (self._phase + 0.05) % 1.0
+        m, r = self.MARGIN, self.rect()           # dirty ONLY the halo margin — children stay put
+        reg = QtGui.QRegion(r) - QtGui.QRegion(r.adjusted(m, m, -m, -m))
+        self.update(reg)
+    def paintEvent(self, e):
+        m = self.MARGIN
+        inner = self.rect().adjusted(m, m, -m, -m)
+        breath = 0.5 - 0.5 * math.cos(2 * math.pi * self._phase)      # 0 → 1 → 0
+        qp = QtGui.QPainter(self); qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        qp.setBrush(QtCore.Qt.NoBrush)
+        for k in range(1, m):                       # rings fade outward; the breath lifts them all
+            a = int((1 - k / m) ** 2 * (70 + 110 * breath))
+            qp.setPen(QtGui.QPen(QtGui.QColor(0, 191, 255, a), 1.4))
+            qp.drawRoundedRect(QtCore.QRectF(inner).adjusted(-k, -k, k, k), 6 + k, 6 + k)
+        qp.end()
+
+
+class TwoRowTabs(QtWidgets.QTabWidget):
+    """A QTabWidget whose single long tab row is replaced by TWO rows above the pages:
+    row 1 = main events & diagnostics, row 2 = advanced. Every page keeps the ordinary
+    QTabWidget API (addTab/insertTab/removeTab/setCurrentWidget/indexOf…) — the rows mirror
+    it through the tabInserted/tabRemoved hooks. Each row is drag-and-drop re-orderable like
+    the original single bar; right-click a tab to move it to the other row. Both rows persist
+    in QSettings tabs/rows (the legacy tabs/order list migrates on first run)."""
+    ADVANCED = {"₿TC.oracle", "🜚 Ordinals", "Indexes", "🖥 Control", "I.C.E.", "RPC Console", "⟲ SPINTRADE"}
+    ROWS = (("main", "main events · diagnostics — drag to reorder, right-click to move a tab down"),
+            ("adv",  "advanced — drag to reorder, right-click to move a tab up"))
+    def __init__(self):
+        super().__init__()
+        self.tabBar().hide()                                # the native row is replaced, not removed
+        self._syncing = False; self._restored = False
+        self.rows = QtWidgets.QWidget(); rl = QtWidgets.QVBoxLayout(self.rows)
+        rl.setContentsMargins(0, 0, 0, 0); rl.setSpacing(0)
+        self.bars = {}
+        for key, tip in self.ROWS:
+            b = QtWidgets.QTabBar(); b.setMovable(True); b.setExpanding(False); b.setDrawBase(False)
+            b.setUsesScrollButtons(True); b.setElideMode(QtCore.Qt.ElideNone)   # never 'Index…': scroll instead
+            b.setProperty("row", key); b.setProperty("inactive", False); b.setToolTip(tip)
+            b.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda pos, b=b: self._row_menu(b, pos))
+            b.currentChanged.connect(lambda i, b=b: self._bar_picked(b, i))
+            b.tabMoved.connect(self._save)
+            rl.addWidget(b); self.bars[key] = b
+        self.currentChanged.connect(self._sync)
+    # ---- mirroring the pages -------------------------------------------------------------
+    def setIconSize(self, sz):
+        super().setIconSize(sz)
+        for b in self.bars.values(): b.setIconSize(sz)
+    def _row_for(self, text):
+        return "adv" if text in self.ADVANCED else "main"
+    def tabInserted(self, index):
+        w, text, icon = self.widget(index), self.tabText(index), self.tabIcon(index)
+        bar = self.bars[self._row_for(text)]
+        at = 0                                                # keep the caller's intended neighbourhood:
+        for k in range(index - 1, -1, -1):                    # right after the nearest preceding page
+            pred = self.widget(k)                             # that lives in this row (rows may have
+            j = next((j for j in range(bar.count()) if bar.tabData(j) is pred), -1)   # been reordered)
+            if j >= 0: at = j + 1; break
+        bar.blockSignals(True)
+        j = bar.insertTab(at, icon, text) if not icon.isNull() else bar.insertTab(at, text)
+        bar.setTabData(j, w); bar.blockSignals(False)
+        self._sync()
+    def tabRemoved(self, index):
+        for bar in self.bars.values():
+            for j in reversed(range(bar.count())):
+                if self.indexOf(bar.tabData(j)) == -1:
+                    bar.blockSignals(True); bar.removeTab(j); bar.blockSignals(False)
+        self._sync()
+    def _bar_picked(self, bar, i):
+        if self._syncing or i < 0: return
+        w = bar.tabData(i)
+        if w is not None and w is not self.currentWidget(): self.setCurrentWidget(w)
+    def _sync(self, *_):
+        """Highlight the current page's tab in its row; the other row shows no selection."""
+        if self._syncing: return
+        self._syncing = True
+        cur = self.currentWidget()
+        for bar in self.bars.values():
+            j = next((k for k in range(bar.count()) if bar.tabData(k) is cur), -1)
+            if j >= 0: bar.setCurrentIndex(j)
+            inactive = j < 0
+            if bar.property("inactive") != inactive:
+                bar.setProperty("inactive", inactive); bar.style().unpolish(bar); bar.style().polish(bar)
+        self._syncing = False
+    # ---- rows: move / persist ------------------------------------------------------------
+    def _row_menu(self, bar, pos):
+        i = bar.tabAt(pos)
+        if i < 0: return
+        other = "adv" if bar.property("row") == "main" else "main"
+        m = QtWidgets.QMenu(bar)
+        act = m.addAction(("▼ move to advanced row" if other == "adv" else "▲ move to main row")
+                          + f"   {bar.tabText(i)}")
+        if m.exec(bar.mapToGlobal(pos)) is act: self.move_to_row(bar.tabData(i), other)
+    def move_to_row(self, w, row):
+        src = next((b for b in self.bars.values() if any(b.tabData(k) is w for k in range(b.count()))), None)
+        dst = self.bars[row]
+        if src is None or src is dst: return
+        i = next(k for k in range(src.count()) if src.tabData(k) is w)
+        text, icon = src.tabText(i), src.tabIcon(i)
+        for b in (src, dst): b.blockSignals(True)
+        src.removeTab(i)
+        j = dst.addTab(icon, text) if not icon.isNull() else dst.addTab(text)
+        dst.setTabData(j, w)
+        for b in (src, dst): b.blockSignals(False)
+        self._sync(); self._save()
+    def _save(self, *_):
+        if not self._restored: return                         # never persist a half-restored state
+        rows = {k: [b.tabText(i) for i in range(b.count())] for k, b in self.bars.items()}
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("tabs/rows", json.dumps(rows, ensure_ascii=False))
+    def restore_rows(self):
+        """Apply the persisted two-row layout (or migrate the legacy single-row tabs/order)."""
+        st = QtCore.QSettings("BANKON", "bankon-qt")
+        rows = None
+        try: rows = json.loads(st.value("tabs/rows") or "null")
+        except Exception: rows = None
+        if not isinstance(rows, dict):
+            legacy = st.value("tabs/order") or []
+            if isinstance(legacy, str): legacy = [legacy]
+            legacy = ["I.C.E." if n == "ICE" else n for n in legacy]
+            rows = {k: [n for n in legacy if self._row_for(n) == k] for k in self.bars}   # same order, split by row
+        for key, names in rows.items():
+            if key not in self.bars: continue
+            for name in names:                                # tabs the user moved across rows
+                for b in self.bars.values():
+                    if b is self.bars[key]: continue
+                    for i in range(b.count()):
+                        if b.tabText(i) == name: self.move_to_row(b.tabData(i), key); break
+            bar, pos = self.bars[key], 0
+            for name in names:                                # stable re-order within the row
+                for i in range(pos, bar.count()):
+                    if bar.tabText(i) == name:
+                        if i != pos:
+                            bar.blockSignals(True); bar.moveTab(i, pos); bar.blockSignals(False)
+                        pos += 1; break
+        self._restored = True; self._sync(); self._save()
+
+
 def goto_tab(widget, attr):
     """Cross-link between tabs: jump the main window to the tab held in Main.<attr>."""
     try:
@@ -8213,7 +8395,7 @@ class AdminWindow(QtWidgets.QWidget):
 
     def _reset_layout(self):
         st = QtCore.QSettings("BANKON", "bankon-qt")
-        for k in ("tabs/order", "tabs/geomap", "admin/dock", "admin/geometry", "admin/open",
+        for k in ("tabs/order", "tabs/rows", "tabs/geomap", "admin/dock", "admin/geometry", "admin/open",
                   "banner/dock", "geomap/borders", "geomap/cities", "geomap/accuracy",
                   "geomap/price", "geomap/tz", "geomap/ovl_node", "geomap/ovl_net", "geomap/ovl_blocks",
                   "geomap/ovl_fees", "geomap/feed", "geomap/marks", "geomap/nodeovl",
@@ -8244,23 +8426,19 @@ class Main(QtWidgets.QMainWindow):
         self.resize(int(avail.width() * 0.92), int(avail.height() * 0.92))
         self.setMinimumSize(min(720, avail.width()), min(520, avail.height()))
         self.move(avail.center() - self.rect().center())
-        self.tabs = QtWidgets.QTabWidget()
-        # Central content inset by a margin; an electric-blue glow renders in that
-        # margin = an "auric" shimmer on the outer periphery.
-        central = QtWidgets.QWidget(); cl = QtWidgets.QVBoxLayout(central); cl.setContentsMargins(13, 13, 13, 13); cl.setSpacing(8)
+        self.tabs = TwoRowTabs()                 # two tab rows: main events · diagnostics / advanced
+        # Central content inset by a margin; the electric-blue "auric" halo breathes in that
+        # margin (AuricFrame paints it — margin only, governed clock, no offscreen blur).
+        central = AuricFrame(); cl = QtWidgets.QVBoxLayout(central)
+        cl.setContentsMargins(AuricFrame.MARGIN, AuricFrame.MARGIN, AuricFrame.MARGIN, AuricFrame.MARGIN); cl.setSpacing(8)
         self.titlebar = BannerBar(self)
-        cl.addWidget(self.titlebar); cl.addWidget(self.tabs); self.setCentralWidget(central)
+        tabarea = QtWidgets.QWidget(); tl = QtWidgets.QVBoxLayout(tabarea); tl.setContentsMargins(0, 0, 0, 0); tl.setSpacing(0)
+        tl.addWidget(self.tabs.rows); tl.addWidget(self.tabs, 1)
+        cl.addWidget(self.titlebar); cl.addWidget(tabarea, 1); self.setCentralWidget(central)
         self._central_lay = cl
         # bottom is the DEFAULT starting position (drag it up to re-dock above the tabs)
         if QtCore.QSettings("BANKON", "bankon-qt").value("banner/dock", "bottom") == "bottom":
             self._dock_banner("bottom", save=False)
-        self._glow = QtWidgets.QGraphicsDropShadowEffect(self)
-        self._glow.setColor(QtGui.QColor("#00BFFF")); self._glow.setOffset(0, 0); self._glow.setBlurRadius(22)
-        self.tabs.setGraphicsEffect(self._glow)
-        self._glowAnim = QtCore.QPropertyAnimation(self._glow, b"blurRadius")   # shimmer = pulsing blur
-        self._glowAnim.setDuration(2600); self._glowAnim.setLoopCount(-1)
-        self._glowAnim.setKeyValueAt(0.0, 12); self._glowAnim.setKeyValueAt(0.5, 38); self._glowAnim.setKeyValueAt(1.0, 12)
-        self._glowAnim.start()
         self.ov = OverviewTab(); self.node = NodeTab()
         self.logs = LogsTab()            # ₿itcoin Core logs — tail/search/verbosity/export
         self.net = NetworkTab()
@@ -8290,11 +8468,9 @@ class Main(QtWidgets.QMainWindow):
                 self.tabs.addTab(w, emoji_icon(name[0]), name[1])
             else:
                 self.tabs.addTab(w, name)
-        # tabs are DRAG-AND-DROP re-orderable — the client's chosen order persists across
-        # sessions (restore BEFORE connecting tabMoved, so restoring doesn't re-save)
-        self.tabs.setMovable(True)
-        self._restore_tab_order()
-        self.tabs.tabBar().tabMoved.connect(self._save_tab_order)
+        # both tab rows are DRAG-AND-DROP re-orderable and right-click moves a tab between rows —
+        # the client's chosen layout persists across sessions (tabs/rows; legacy tabs/order migrates)
+        self.tabs.restore_rows()
         self.tabs.currentChanged.connect(self.do_refresh)
         # ICE forensics → Net Map cross-link: jump to the map with the peer selected
         self.ice.netmap_link = self._show_peer_on_map
@@ -8398,20 +8574,6 @@ class Main(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(700, self._show_admin)
         self.apply_rate(); self.poll_health(); self.do_refresh()
     def current(self): return self.tabs.currentWidget()
-    def _save_tab_order(self, *_):
-        QtCore.QSettings("BANKON", "bankon-qt").setValue(
-            "tabs/order", [self.tabs.tabText(i) for i in range(self.tabs.count())])
-    def _restore_tab_order(self):
-        saved = QtCore.QSettings("BANKON", "bankon-qt").value("tabs/order") or []
-        if isinstance(saved, str): saved = [saved]          # QSettings collapses 1-item lists
-        saved = ["I.C.E." if n == "ICE" else n for n in saved]   # tab renamed — keep old orders working
-        bar, pos = self.tabs.tabBar(), 0
-        for name in saved:                                  # stable re-order; unknown names skip,
-            for i in range(pos, self.tabs.count()):         # new tabs keep their default place
-                if self.tabs.tabText(i) == name:
-                    if i != pos: bar.moveTab(i, pos)
-                    pos += 1
-                    break
     def _toggle_invert(self, on):
         # invert + blackICE are mutually exclusive themes; enabling one clears the other
         if on and self.blackice_chk.isChecked():
@@ -8822,6 +8984,12 @@ QSS = """
     background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #1a2c3c, stop:1 #13202c);
     border-bottom:2px solid #00BFFF; }
   QTabBar::tab:hover { color:#7DF9FF; background:#14202d; }
+  /* two-row tab bar: the advanced row is quieter; a row that does not hold the current page
+     shows no selection (QTabBar always has a "current" tab — we style it away) */
+  QTabBar[row="adv"]::tab { padding:4px 12px; font-size:11px; color:#6f879b; background:#0c1219; }
+  QTabBar[row="adv"]::tab:selected { color:#dfe8f0; }
+  QTabBar[inactive="true"]::tab:selected { color:#8aa0b4; font-weight:400; background:#10161f; border-bottom:0; }
+  QTabBar[row="adv"][inactive="true"]::tab:selected { color:#6f879b; background:#0c1219; }
   /* named monospace stack for every inline font-family:monospace site (inheritance) */
   QPlainTextEdit, QTableWidget, QTreeWidget { font-family:"DejaVu Sans Mono","Liberation Mono",monospace; }
   QProgressBar { border:1px solid #0e3d57; border-radius:6px; text-align:center; background:#070d14; color:#eef3f8; }
@@ -8908,4 +9076,5 @@ if __name__ == "__main__":
     app.aboutToQuit.connect(shutdown_workers)   # wait for live threads → clean exit
     app.applicationStateChanged.connect(                      # unfocused → animations at ¼ rate
         lambda st: anim_retune(active=(st == QtCore.Qt.ApplicationActive)))
+    start_profiler()                                          # only with BANKON_QT_PROFILE=/path
     w = Main(); w.show(); sys.exit(app.exec())
