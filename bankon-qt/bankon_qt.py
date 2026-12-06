@@ -521,7 +521,7 @@ def runway_text(proj):
     if not proj:
         return None, None
     months = proj["months"]
-    col = "#f85149" if months < 3 else ("#F7931A" if months < 12 else "#16C784")
+    col = "#f85149" if months < 3 else ("#FFD166" if months < 12 else "#F7931A")   # disk runway: orange healthy · amber < 1 y · red < 3 mo
     basis = f"{proj['basis']} · +10%/yr tx"
     txt = ("runway > 40 years" if proj["capped"]
            else f"runway ≈ {months:.1f} months ({basis})" if months < 24
@@ -874,7 +874,7 @@ class OverviewTab(QtWidgets.QWidget):
         ptxt = f"{pct:.4f}" if DISPLAY["mode"] != "scientific" else f"{pct}"
         self.bar.setFormat("🎉 100.0000% VERIFIED ✓" if done
                            else f"{ptxt}%{' (cached)' if stale else ''}")
-        col = "#F7931A" if done else sync_color(float(pct))     # 100% verified → celebrate in ₿ orange
+        col = CANDLE if done else sync_color(float(pct))        # 100% verified → candle green (the chain is a candle that stayed lit)
         self.bar.setStyleSheet("QProgressBar{border:1px solid #0e3d57;border-radius:6px;text-align:center;"
                                "background:#070d14;color:#eef3f8;font-weight:%s;} "
                                "QProgressBar::chunk{background:%s;border-radius:5px;}"
@@ -994,7 +994,7 @@ class OverviewTab(QtWidgets.QWidget):
             self.fsbar.setValue(min(1000, pct * 10))
             full = avail < 2 * 1073741824            # < 2 GiB free → the node can't write (real "full")
             low = avail < 20 * 1073741824
-            col = "#f85149" if full else ("#F7931A" if low else "#16C784")
+            col = "#f85149" if full else ("#FFD166" if low else "#F7931A")   # HD feedback is ₿ orange when healthy; amber = low; red = full
             self.fsbar.setStyleSheet("QProgressBar{border:1px solid #0e3d57;border-radius:5px;text-align:center;background:#070d14;color:#eef3f8}"
                                      "QProgressBar::chunk{background:%s;border-radius:4px}" % col)
             self.fsbar.setFormat(f"disk {df.get('pcent','?')} · {self._gib(avail)} free of {self._gib(size)}"
