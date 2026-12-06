@@ -99,6 +99,21 @@ def _idl_dense(step=2.0):
     return pts
 IDL_DENSE = _idl_dense()
 
+def subsolar(ts=None):
+    """(lat, lon) of the point under the sun at `ts` (UTC epoch) — declination from the day of year,
+    longitude from UTC hour + the equation of time. Good to about half a degree: the terminator the
+    globe and flat map draw is the real one for right now."""
+    ts = time.time() if ts is None else ts
+    t = time.gmtime(ts); n = t.tm_yday
+    decl = 23.44 * math.sin(math.radians(360.0 / 365.0 * (284 + n)))
+    b = math.radians(360.0 / 364.0 * (n - 81))
+    eot = 9.87 * math.sin(2 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)          # minutes
+    hours = t.tm_hour + t.tm_min / 60.0 + t.tm_sec / 3600.0 + eot / 60.0
+    lon = -15.0 * (hours - 12.0)
+    lon = (lon + 180.0) % 360.0 - 180.0
+    return decl, lon
+
+
 def bind(**host):
     """The shell hands in its own helpers so every surface shares one governor, one format switch."""
     globals().update({k: v for k, v in host.items() if v is not None})
@@ -122,7 +137,10 @@ class GlobeWidget(QtWidgets.QWidget):
         self._touched = False                  # True once the hand has rotated the globe
         self.zoom = 1.0
         self._cities = []                      # [(name, lat, lon)] — revealed by zoom (LOD)
+        self.show_sun = True                   # ☀ the REAL sun: day/night from the UTC clock
+        self._arcs_n = 36                      # great-circle samples per arc (finer when zoomed in)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)   # keyboard motion (arrows · + − · Home)
+        self.grabGesture(QtCore.Qt.PinchGesture)     # motion mapping: pinch = zoom · twist = spin
         self._drag = None; self._vel = 0.0     # hand-drag state + fling inertia (deg/frame)
         self._nodes, self._peers, self._arcs, self._my = [], [], [], None
         self._fphase = 0.0                     # packet-flow phase (comets riding the arcs)
@@ -173,6 +191,48 @@ class GlobeWidget(QtWidgets.QWidget):
             self.zoom = max(self.ZOOM_MIN, min(self.ZOOM_MAX, self.zoom * zoom_factor))
         if fling is not None: self._vel = fling
         self.update()
+    def event(self, e):
+        if e.type() == QtCore.QEvent.Gesture:                   # touch: pinch = zoom · rotation = spin
+            g = e.gesture(QtCore.Qt.PinchGesture)
+            if g is not None:
+                ch = g.changeFlags()
+                self.motion(zoom_factor=g.scaleFactor() if ch & QtWidgets.QPinchGesture.ScaleFactorChanged else 1.0,
+                            spin_deg=-g.rotationAngle() + g.lastRotationAngle() if ch & QtWidgets.QPinchGesture.RotationAngleChanged else 0.0)
+                return True
+        return super().event(e)
+    def _unproject(self, px, py):
+        """Screen point → (lat, lon_view) on the front hemisphere, or None off the disc.
+        lon_view is in the drawing frame (centre = 90°): geographic lon = lon_view − spin."""
+        w, h = self.width(), self.height(); cx, cy = w / 2, h / 2; R = (min(w, h) / 2 - 16) * self.zoom
+        nx, ny = (px - cx) / R, -(py - cy) / R
+        r2 = nx * nx + ny * ny
+        if r2 > 1.0: return None
+        z2 = math.sqrt(1 - r2); ct, st = math.cos(self.view_tilt), math.sin(self.view_tilt)
+        y = ny * ct + z2 * st; z = -ny * st + z2 * ct; x = nx
+        return math.degrees(math.asin(max(-1.0, min(1.0, y)))), math.degrees(math.atan2(z, x))
+    def zoom_at(self, factor, px, py):
+        """Zoom with the point under the cursor held where it is: the centre moves toward that point
+        by the share the zoom grew — so wheeling over a country dives INTO that country."""
+        f = max(self.ZOOM_MIN, min(self.ZOOM_MAX, self.zoom * factor)) / self.zoom
+        if f == 1.0: return
+        pt = self._unproject(px, py)
+        if pt is not None:
+            lat, lonv = pt
+            d_lon = ((lonv - 90.0) + 180.0) % 360.0 - 180.0          # offset from the view centre (east +)
+            d_lat = lat - math.degrees(self.view_tilt)
+            k = 1.0 - 1.0 / f                                         # zoom in → move toward the point
+            self.spin = (self.spin - d_lon * k) % 360
+            lim = math.radians(85)
+            self.view_tilt = max(-lim, min(lim, self.view_tilt + math.radians(d_lat * k)))
+            self._centered = True; self._touched = True
+        self.motion(zoom_factor=f)
+    def mouseDoubleClickEvent(self, e):
+        """Double-click a node: dive to it (centre + 4×). Double-click empty globe: the whole world."""
+        p = e.position()
+        for (hx, hy, hr, pk) in self._hits:
+            if (p.x() - hx) ** 2 + (p.y() - hy) ** 2 <= (hr + 6) ** 2 and "lat" in pk:
+                self.center_on(pk["lat"], pk["lon"]); self.zoom = max(self.zoom, 4.0); self._touched = True; self.update(); return
+        self.reset_view()
     def keyPressEvent(self, e):
         k, M = e.key(), self.MOTION
         if k == QtCore.Qt.Key_Left: self.motion(spin_deg=-M["key_spin_deg"])
@@ -213,7 +273,7 @@ class GlobeWidget(QtWidgets.QWidget):
         self._drag = None; self.setCursor(QtCore.Qt.OpenHandCursor)
     def wheelEvent(self, e):
         d = e.angleDelta().y()
-        if d: self.motion(zoom_factor=self.MOTION["wheel_zoom_step"] if d > 0 else 1 / self.MOTION["wheel_zoom_step"])
+        if d: self.zoom_at(self.MOTION["wheel_zoom_step"] if d > 0 else 1 / self.MOTION["wheel_zoom_step"], e.position().x(), e.position().y())
     def set_auto_speed(self, dpf): self.auto = dpf          # signed deg/frame from the spin slider
     def center_on(self, lat, lon):
         """Rotate the globe so (lat, lon) faces the viewer dead-centre: spin puts the
@@ -234,7 +294,7 @@ class GlobeWidget(QtWidgets.QWidget):
         self._nodes = nodes[:700]              # subsample the cloud for smooth spin
         self._peers = peers                    # list of dicts — see GeoMapTab._redraw for the keys
         self._my = my
-        self._arcs = [great_circle_points(my[0], my[1], p["lat"], p["lon"], 36) for p in peers] if my else []
+        self._arcs = [great_circle_points(my[0], my[1], p["lat"], p["lon"], self._arcs_n) for p in peers] if my else []
         if my and not self._centered:          # DEFAULT view: our node front and centre, no spin
             self.center_on(my[0], my[1])
         self.update()
@@ -264,8 +324,10 @@ class GlobeWidget(QtWidgets.QWidget):
         for frac, col, inbound in ((pin, QtGui.QColor("#F7931A"), True),
                                    (pout, QtGui.QColor("#16C784"), False)):
             if frac <= 0: continue
-            npk = 1 + int(round(2 * frac)); spd = 0.5 + 2.0 * frac; rad = 1.5 + 2.3 * frac
-            alpha = int(110 + 145 * q)
+            burst = self._peers[k].get("burst", 0.0) if k < len(self._peers) else 0.0
+            npk = 1 + int(round(2 * frac)); spd = (0.4 + 1.6 * frac) * (0.45 + 0.55 * q)   # pace = bytes × link speed (ping)
+            rad = (1.5 + 2.3 * frac) * (1.0 + 0.8 * burst)                                  # a real burst swells the head
+            alpha = int(min(255, (110 + 145 * q) * (1.0 + 0.3 * burst)))
             tail = 2 + int(3 * frac)
             for j in range(npk):
                 t = (self._fphase * spd + j / npk + k * (0.13 if inbound else 0.17)) % 1.0
@@ -287,17 +349,23 @@ class GlobeWidget(QtWidgets.QWidget):
                 qp.setPen(QtCore.Qt.NoPen)
                 qp.setBrush(QtGui.QBrush(QtGui.QColor(col.red(), col.green(), col.blue(), alpha)))
                 qp.drawEllipse(QtCore.QPointF(hx, hy), rad, rad)
-    def _ensure_map(self, R):
-        """Spin-independent per-pixel map (lat→row, base-lon→col, Lambert shade, disc mask).
-        Rebuilt only when size/tilt/zoom change; spin is a cheap column shift each frame."""
+    def _ensure_map(self, R, cx, cy, w, h):
+        """Spin-independent per-pixel map of the VISIBLE part of the disc (lat row, base-lon column,
+        view-light Lambert, disc mask) at up to one sample per screen pixel, capped at ~1 M samples.
+        Rebuilt only when size / tilt / zoom / window change; spin is a cheap column shift each frame."""
         import numpy as np
-        D = int(min(2 * R, 1024 if self.zoom > 1.05 else 640)) or 2   # deeper zoom → finer sampling
-        key = (D, round(self.view_tilt, 4))
+        x0, x1 = max(cx - R, 0.0), min(cx + R, float(w)); y0, y1 = max(cy - R, 0.0), min(cy + R, float(h))
+        if x1 <= x0 or y1 <= y0: x0, x1, y0, y1 = cx - R, cx + R, cy - R, cy + R
+        vw, vh = x1 - x0, y1 - y0
+        cap = 1_000_000 if self.zoom > 1.05 else 640 * 640
+        sc = min(1.0, math.sqrt(cap / max(1.0, vw * vh)))
+        Wm, Hm = max(2, int(vw * sc)), max(2, int(vh * sc))
+        key = (Wm, Hm, round(x0, 1), round(y0, 1), round(R, 1), round(self.view_tilt, 4))
         if self._mkey == key:
             return
-        ax = (np.arange(D) + 0.5) / D * 2 - 1
-        nx = np.broadcast_to(ax, (D, D))                 # x across columns
-        ny = np.broadcast_to(-ax[:, None], (D, D))       # y down rows (y up)
+        xs = (x0 + (np.arange(Wm) + 0.5) * vw / Wm - cx) / R          # normalised disc coords of each sample
+        ys = -((y0 + (np.arange(Hm) + 0.5) * vh / Hm) - cy) / R
+        nx = np.broadcast_to(xs, (Hm, Wm)); ny = np.broadcast_to(ys[:, None], (Hm, Wm))
         r2 = nx * nx + ny * ny
         mask = r2 <= 1.0
         z2 = np.sqrt(np.clip(1 - r2, 0, 1))              # front-hemisphere depth
@@ -309,24 +377,42 @@ class GlobeWidget(QtWidgets.QWidget):
         lon = np.degrees(np.arctan2(z, x))               # base longitude at spin=0
         self._mrow = np.clip(((90 - lat) / 180 * self._th).astype(np.int32), 0, self._th - 1)
         self._mcol0 = (lon + 180) / 360 * self._tw       # float texel column (per frame: −spin shift)
-        lx, ly, lz = -0.5, 0.55, 0.78                    # fixed sun (upper-left, toward viewer)
+        self._mlon = lon.astype(np.float32); self._msin = np.sin(np.radians(lat)).astype(np.float32)
+        self._mcos = np.cos(np.radians(lat)).astype(np.float32)
+        lx, ly, lz = -0.5, 0.55, 0.78                    # fixed view light (the 3D ball look)
         ln = (lx * lx + ly * ly + lz * lz) ** 0.5
         lam = np.clip((nx * lx + ny * ly + z2 * lz) / ln, 0, 1)
-        self._mshade = (0.32 + 0.68 * lam)               # ambient + diffuse → 3D ball look
+        self._mshade = (0.32 + 0.68 * lam).astype(np.float32)
         self._mmask = mask
-        self._mD = D; self._mkey = key
-    def _globe_image(self):
-        """Render the spinning Blue Marble sphere to a QImage (spin = texture column shift)."""
+        self._mrect = QtCore.QRectF(x0, y0, vw, vh); self._mW, self._mH = Wm, Hm
+        self._mkey = key; self._sunkey = None
+    def _sun_shade(self):
+        """Day/night factor per sample for the REAL sun at this UTC minute and this spin: cos of the
+        solar zenith with a ±6° twilight ramp. Cached per (spin, minute) — a still globe costs nothing."""
         import numpy as np
-        D = self._mD
+        decl, slon = subsolar()
+        key = (round(self.spin, 2), int(time.time() // 60))
+        if self._sunkey == key: return self._msun
+        geo_lon = np.radians(self._mlon - np.float32(self.spin))                 # texel longitude under this sample
+        cosz = self._msin * np.float32(math.sin(math.radians(decl))) + \
+               self._mcos * np.float32(math.cos(math.radians(decl))) * np.cos(geo_lon - np.float32(math.radians(slon)))
+        self._msun = np.clip((cosz + 0.105) / 0.21, 0.0, 1.0).astype(np.float32)   # −6° … +6° twilight
+        self._sunkey = key
+        return self._msun
+    def _globe_image(self):
+        """Render the visible window of the spinning Blue Marble sphere (spin = texture column shift)."""
+        import numpy as np
         shift = self.spin / 360.0 * self._tw
         col = ((self._mcol0 - shift) % self._tw).astype(np.int32)
-        rgb = self._tex[self._mrow, col]                                  # (D,D,3) gathered imagery
-        out = np.zeros((D, D, 4), dtype=np.uint8)
-        out[..., :3] = np.clip(rgb * self._mshade[..., None], 0, 255).astype(np.uint8)
+        rgb = self._tex[self._mrow, col]                                  # (H,W,3) gathered imagery
+        shade = self._mshade
+        if self.show_sun:                                                 # night = 22 % of day, soft terminator
+            shade = (0.22 + 0.78 * self._sun_shade()) * (0.55 + 0.45 * self._mshade)
+        out = np.zeros((self._mH, self._mW, 4), dtype=np.uint8)
+        out[..., :3] = np.clip(rgb * shade[..., None], 0, 255).astype(np.uint8)
         out[..., 3] = self._mmask * 255
         self._imgbuf = out                                               # keep alive for the QImage
-        return QtGui.QImage(out.data, D, D, 4 * D, QtGui.QImage.Format_RGBA8888)
+        return QtGui.QImage(out.data, self._mW, self._mH, 4 * self._mW, QtGui.QImage.Format_RGBA8888)
     def paintEvent(self, e):
         qp = QtGui.QPainter(self); qp.setRenderHint(QtGui.QPainter.Antialiasing)
         qp.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
@@ -338,10 +424,14 @@ class GlobeWidget(QtWidgets.QWidget):
         atm.setColorAt(1.0, QtGui.QColor(72, 178, 242, 0))
         qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QBrush(atm))
         qp.drawEllipse(QtCore.QPointF(cx, cy), R * 1.16, R * 1.16)
+        want = 120 if self.zoom >= 2.5 else 36
+        if want != self._arcs_n and self._my and self._peers:            # finer great circles when close
+            self._arcs_n = want
+            self._arcs = [great_circle_points(self._my[0], self._my[1], p["lat"], p["lon"], want) for p in self._peers]
         if self._tex is not None:
             # hyperreal: real NASA Blue Marble wrapped on the WGS84 sphere, Lambert-shaded
-            self._ensure_map(R)
-            qp.drawImage(QtCore.QRectF(cx - R, cy - R, 2 * R, 2 * R), self._globe_image(), QtCore.QRectF(0, 0, self._mD, self._mD))
+            self._ensure_map(R, cx, cy, w, h)
+            qp.drawImage(self._mrect, self._globe_image(), QtCore.QRectF(0, 0, self._mW, self._mH))
             qp.setPen(QtGui.QPen(QtGui.QColor("#0e3d57"), 2)); qp.setBrush(QtCore.Qt.NoBrush)
             qp.drawEllipse(QtCore.QPointF(cx, cy), R, R)
         else:
@@ -721,6 +811,11 @@ class GeoMapTab(QtWidgets.QWidget):
         self.utc_chk.setToolTip("UTC hour meridians (every 15°, prime meridian highlighted) + the "
                                 "INTERNATIONAL DATE LINE's official zigzag — off by default")
         self.utc_chk.toggled.connect(self._overlay_changed); top.addWidget(self.utc_chk)
+        self.sun_chk = QtWidgets.QCheckBox("☀ sun")
+        self.sun_chk.setChecked(_st.value("geomap/sun", "true") == "true")       # ON by default: the real clock
+        self.sun_chk.setToolTip("The REAL sun: day and night from the UTC clock (declination + equation of time, ≈ ½°).\n"
+                                "Globe: the lit hemisphere and a soft twilight terminator. Flat map: the night shade and the ☀ subsolar point.")
+        self.sun_chk.toggled.connect(self._overlay_changed); top.addWidget(self.sun_chk)
         self.toggle = QtWidgets.QPushButton("🗺 Flat map"); self.toggle.setToolTip("Switch spinning globe / flat map")
         self.toggle.clicked.connect(self._toggle); top.addWidget(self.toggle)
         # Flat-map projection: plate carrée (EPSG:4326) or the accurate flat-earth
@@ -861,6 +956,7 @@ class GeoMapTab(QtWidgets.QWidget):
         self._fphase = 0.0
         self._ftimer = anim_timer(self, self._flow_pulse, 160)   # was 80 ms; increment doubled
         self._live_t = anim_timer(self, self._live_tick, 5000)   # live flow: 5 s peer poll while visible
+        self._night_items = []; self._sun_t = anim_timer(self, self._sun_tick, 60000)   # the terminator moves ¼° a minute
         cities_ensure_full()      # complete GeoNames city list loads in the background (lazy, ~1s)
         # DNS-named peers (addnode'd seed hostnames ride getpeerinfo.addr verbatim) resolve
         # here once per session so they can be plotted — labeled approximate, never implied exact
@@ -913,6 +1009,9 @@ class GeoMapTab(QtWidgets.QWidget):
         self.globe.show_borders = self.borders_chk.isChecked()
         self.globe.show_acc = self.acc_chk.isChecked()
         self.globe.show_utc = self.utc_chk.isChecked()
+        st.setValue("geomap/sun", "true" if self.sun_chk.isChecked() else "false")
+        self.globe.show_sun = self.sun_chk.isChecked(); self.globe.update()
+        for _w, g in self._watchers: g.show_sun = self.globe.show_sun; g.update()
         self._bg = None                        # borders/UTC lines live in the cached background pixmap
         self._redraw(); self.globe.update()
     # ── timezone choice (UTC default · local · fixed UTC offset) — every stamp on this map ──
@@ -1033,7 +1132,7 @@ class GeoMapTab(QtWidgets.QWidget):
         hint = QtWidgets.QLabel("drag = spin · wheel or + − = zoom in to the cities · arrows = turn · Home = your node · resize the window = resize the world")
         hint.setStyleSheet("color:#5a6b7b;font-size:10px"); hint.setAlignment(QtCore.Qt.AlignCenter); lay.addWidget(hint)
         win.resize(640, 680)
-        gw.show_utc = self.globe.show_utc; gw.set_cities(self.globe._cities)
+        gw.show_utc = self.globe.show_utc; gw.show_sun = self.globe.show_sun; gw.set_cities(self.globe._cities)
         gw.show_borders = self.globe.show_borders; gw.show_acc = self.globe.show_acc
         gw.my_tip = self.globe.my_tip
         gw.set_data(list(self.globe._nodes), self.globe._peers, self.globe._my)
@@ -1214,6 +1313,29 @@ class GeoMapTab(QtWidgets.QWidget):
         live = {p.get("addr") for p in peers or []}   # departed peers must not haunt the totals
         self._rates = {a: r for a, r in self._rates.items() if a in live}
         self._prev = {a: s for a, s in self._prev.items() if a in live}
+    def _sun_tick(self):
+        if anim_on(self.globe): self.globe.update()
+        if anim_on(self.view): self._draw_night()
+    def _draw_night(self):
+        """Flat map: shade the night hemisphere for the real sun right now and mark the subsolar point."""
+        for it in self._night_items:
+            try: self.scene.removeItem(it)
+            except Exception: pass
+        self._night_items = []
+        if not self.sun_chk.isChecked() or self.projmode != "plate": return
+        decl, slon = subsolar(); d = math.radians(decl)
+        pts = []
+        for lon in range(-180, 181, 3):                     # the terminator: cos(zenith) = 0
+            lat = math.degrees(math.atan2(-math.cos(math.radians(lon - slon)), math.tan(d))) if abs(d) > 1e-6 else 0.0
+            pts.append(QtCore.QPointF(*self.proj(lon, max(-89.9, min(89.9, lat)))))
+        pole = -90 if decl > 0 else 90                      # the pole in darkness
+        poly = QtGui.QPolygonF(pts + [QtCore.QPointF(*self.proj(180, pole)), QtCore.QPointF(*self.proj(-180, pole))])
+        it = self.scene.addPolygon(poly, QtGui.QPen(QtGui.QColor(72, 178, 242, 60), 0.8), QtGui.QBrush(QtGui.QColor(2, 6, 14, 110)))
+        it.setZValue(0.5); self._night_items.append(it)
+        sx, sy = self.proj(slon, decl)
+        sun = self.scene.addEllipse(sx - 4, sy - 4, 8, 8, QtGui.QPen(QtGui.QColor("#FFD37A"), 1), QtGui.QBrush(QtGui.QColor(255, 211, 122, 160)))
+        sun.setZValue(0.6); sun.setToolTip(f"☀ subsolar point {decl:+.1f}°, {slon:+.1f}° · {time.strftime('%H:%M UTC', time.gmtime())}")
+        self._night_items.append(sun)
     def _live_tick(self):
         # the image follows the ACTUAL activity: a 5 s peer poll while the map (or an extracted
         # world) is on screen; comets are re-driven in place — no scene rebuild, no texture work
@@ -1221,14 +1343,21 @@ class GeoMapTab(QtWidgets.QWidget):
         spawn("getpeerinfo", self._on_live, timeout=8)
     def _on_live(self, peers, stale):
         if stale and not peers: return
+        before = dict(self._rates)
         self._update_rates(peers)
+        bursts = {}                                   # a REAL burst: the rate more than doubled and is >2 KiB/s
+        for a, (ri, ro) in self._rates.items():
+            oi, oo = before.get(a, (0.0, 0.0)); new = ri + ro
+            bursts[a] = 1.0 if (new > 2048 and new > 2.0 * max(1.0, oi + oo)) else 0.0
         for pk in self.globe._peers:                  # the watcher globes share these very dicts
             ri, ro = self._rates.get(pk.get("addr"), (0.0, 0.0))
             pk["pin"], pk["pout"] = _flow_frac(ri), _flow_frac(ro)
             pk["rate_s"] = f"▼ {fmt_rate(ri)} ▲ {fmt_rate(ro)}" if (ri >= 256 or ro >= 256) else ""
-        for fl in self._flows:                        # flat map lanes: [pts, pin, pout, q, addr]
+            pk["burst"] = max(bursts.get(pk.get("addr"), 0.0), pk.get("burst", 0.0) * 0.5)   # flashes, then decays
+        for fl in self._flows:                        # flat map lanes: [pts, pin, pout, q, addr, burst]
             ri, ro = self._rates.get(fl[4], (0.0, 0.0))
             fl[1], fl[2] = _flow_frac(ri), _flow_frac(ro)
+            if len(fl) > 5: fl[5] = max(bursts.get(fl[4], 0.0), fl[5] * 0.5)
     def _on_peers(self, peers, stale):
         self._update_rates(peers)
         self._peers = peers or []
@@ -1341,17 +1470,19 @@ class GeoMapTab(QtWidgets.QWidget):
         # COMETS, not plain dots: the head rides the arc, a fading tail is laid along the
         # arc's own trailing samples — so the trail bends with the great circle and always
         # points against the direction of travel. Link QUALITY (ping) sets brightness.
-        for k, (pts, pin, pout, q, _addr) in enumerate(self._flows):
+        for k, fl in enumerate(self._flows):
+            pts, pin, pout, q, _addr = fl[:5]; burst = fl[5] if len(fl) > 5 else 0.0
             if len(pts) < 2 or (pin <= 0 and pout <= 0): continue
-            self._comet(pts, pin, QtGui.QColor("#F7931A"), True, k, q)    # IN: peer → node
-            self._comet(pts, pout, QtGui.QColor("#16C784"), False, k, q)  # OUT: node → peer
-    def _comet(self, pts, frac, col, inbound, k, q):
+            self._comet(pts, pin, QtGui.QColor("#F7931A"), True, k, q, burst)    # IN: peer → node
+            self._comet(pts, pout, QtGui.QColor("#16C784"), False, k, q, burst)  # OUT: node → peer
+    def _comet(self, pts, frac, col, inbound, k, q, burst=0.0):
         """One direction's comets along a (possibly seam-broken) node→peer polyline."""
         if frac <= 0:
             return
         n = len(pts)
-        npk = 1 + int(round(2 * frac)); spd = 0.5 + 2.0 * frac; rad = 1.6 + 2.4 * frac
-        alpha = int(110 + 145 * q)
+        npk = 1 + int(round(2 * frac)); spd = (0.4 + 1.6 * frac) * (0.45 + 0.55 * q)   # pace = bytes × link speed
+        rad = (1.6 + 2.4 * frac) * (1.0 + 0.8 * burst)
+        alpha = int(min(255, (110 + 145 * q) * (1.0 + 0.3 * burst)))
         tail = 2 + int(3 * frac)
         for j in range(npk):
             t = (self._fphase * spd + j / npk + k * (0.11 if inbound else 0.17)) % 1.0
@@ -1498,6 +1629,7 @@ class GeoMapTab(QtWidgets.QWidget):
         if self._bg is None or self._bg_n != len(self._net):
             self._build_bg()
         self.scene.addPixmap(self._bg)
+        self._night_items = []; self._draw_night()
         self._lod = {"utc": [], "cities": []}
         if self.utc_chk.isChecked() and self.projmode != "flatearth":   # 🕛 hour names — LOD items that
             for hh in range(-11, 13):                                    # never scale with the zoom
@@ -1529,7 +1661,7 @@ class GeoMapTab(QtWidgets.QWidget):
                     px = x; pts.append((x, y))
                 self.scene.addPath(path, arc_pen)
                 ri, ro = self._rates.get(p.get("addr"), (0.0, 0.0))
-                self._flows.append([pts, _flow_frac(ri), _flow_frac(ro), link_quality(p), p.get("addr")])
+                self._flows.append([pts, _flow_frac(ri), _flow_frac(ro), link_quality(p), p.get("addr"), 0.0])
             _macc = getattr(self, "_my_acc", None)
             if _macc and self.acc_chk.isChecked():
                 self._draw_acc(mx, my_y, my[0], _macc, QtGui.QColor("#F7931A"))

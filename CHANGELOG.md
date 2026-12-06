@@ -22,6 +22,9 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
   wheel zoom, drag pan. Export menu = last 1k / 20k / 200k lines, labelled.
 - **⛓ keep ₿itcoin Core running when ₿ANKON closes** — explicit option (default ON); `bankon stop --core`.
 - **Docs:** quantum posture — continued CP2048-QR compliance stated honestly (docs/security.md).
+- **Geo Map, second iteration:** ☀ real sun (day/night on globe + flat map, refreshed per minute),
+  zoom toward the cursor, double-click dive, visible-window rendering at zoom (crisp + cool), finer arcs
+  when close, pinch/twist gestures, latency-paced comets with burst flashes.
 - **ENS — the EVM connector** (`shared/ens.mjs`, zero dependencies: own Keccak/namehash/DNS-encoding/bech32):
   `bankon.eth` and any name through the ENS Universal Resolver (mainnet + Sepolia, ENSv1/v2/wildcard, CCIP-Read
   reported honestly), aligned with agenticplace/marketspace; `/api/ens/resolve|reverse|profile|identity` on the
