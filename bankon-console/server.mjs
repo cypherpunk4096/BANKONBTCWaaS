@@ -335,10 +335,11 @@ const DEBUG_LOG = `${BTC_DATADIR}/debug.log`;
 // read backwards in-process (no child processes), cached and single-flight.
 const LOG_TAIL_CAP = 32 << 20;                     // never look further back than this (≈6 h of debug=net)
 const LOG_SH_TAIL = `tail -c ${LOG_TAIL_CAP}`;     // for the shell-based diagnostics below
-async function logTailText(bytes = 4 << 20) {
+const DEBUG_LOG_1 = DEBUG_LOG + '.1';               // the newest KEEP MB kept aside by the hygiene rotation
+async function logTailText(bytes = 4 << 20, path = DEBUG_LOG) {
   let fh;
   try {
-    fh = await fsp.open(DEBUG_LOG, 'r');
+    fh = await fsp.open(path, 'r');
     const { size } = await fh.stat();
     const n = Math.min(bytes, size), buf = Buffer.alloc(n);
     await fh.read(buf, 0, n, size - n);
@@ -359,6 +360,10 @@ function lastLogLines(re, n = 1, ttl = 3000) {
       lines.shift();                                   // first line is usually partial
       hits = lines.filter(l => re.test(l));
       if (hits.length >= n || bytes >= LOG_TAIL_CAP) break;
+    }
+    if (hits.length < n && existsSync(DEBUG_LOG_1)) {     // just rotated: the newest lines live in debug.log.1
+      const prev = (await logTailText(4 << 20, DEBUG_LOG_1)).split('\n'); prev.shift();
+      hits = prev.filter(l => re.test(l)).concat(hits);
     }
     return hits.slice(-n);
   })();
@@ -431,7 +436,8 @@ app.get('/api/log/export', (req, res) => {
   res.setHeader('content-type', 'text/plain; charset=utf-8');
   res.setHeader('content-disposition',
     `attachment; filename="bankon-debug-${new Date().toISOString().slice(0, 10)}-last${n}.log"`);
-  const p = spawn('tail', ['-n', String(n), DEBUG_LOG]);
+  // the rotated segment first, then the live file — so a fresh trim never shortens an export
+  const p = spawn('bash', ['-c', 'cat -- "$1" "$2" 2>/dev/null | tail -n "$3"', 'bash', DEBUG_LOG_1, DEBUG_LOG, String(n)]);
   p.stdout.pipe(res);
   p.on('error', () => { try { res.end(); } catch {} });
 });
@@ -1473,6 +1479,57 @@ function _cpuTimes() {
   for (const c of oscpus()) { for (const k in c.times) total += c.times[k]; idle += c.times.idle; }
   return { idle, total };
 }
+// ── host processing power + bitcoind's OWN consumption — exact sysfs/proc integers, one sampler ──
+const _rd = p => { try { return readFileSync(p, 'utf8').trim(); } catch { return null; } };
+const _rdi = p => { const v = _rd(p); return v === null ? null : parseInt(v, 10); };
+function _throttle() {
+  // intel_powerclamp: cur_state IS the % of time the kernel force-idles every core (-1 = not clamping)
+  let idle = null, idleMax = null;
+  try {
+    for (const d of readdirSync('/sys/class/thermal').filter(d => d.startsWith('cooling_device')))
+      if (_rd(`/sys/class/thermal/${d}/type`) === 'intel_powerclamp') {
+        idle = Math.max(0, _rdi(`/sys/class/thermal/${d}/cur_state`) ?? 0); idleMax = _rdi(`/sys/class/thermal/${d}/max_state`);
+      }
+  } catch {}
+  const cur = [], cap = []; let hwMax = null, gov = null;
+  try {
+    for (const d of readdirSync('/sys/devices/system/cpu').filter(d => /^cpu\d+$/.test(d))) {
+      const b = `/sys/devices/system/cpu/${d}/cpufreq`;
+      const c = _rdi(`${b}/scaling_cur_freq`), m = _rdi(`${b}/scaling_max_freq`);
+      if (c) cur.push(c); if (m) cap.push(m);
+      if (hwMax === null) { hwMax = _rdi(`${b}/cpuinfo_max_freq`); gov = _rd(`${b}/scaling_governor`); }
+    }
+  } catch {}
+  const curKHz = cur.length ? Math.round(cur.reduce((a, b) => a + b, 0) / cur.length) : null;
+  const capKHz = cap.length ? Math.min(...cap) : null;
+  const capPct = capKHz && hwMax ? Math.round(capKHz / hwMax * 100) : null;
+  return { idleInjectPct: idle, idleInjectMax: idleMax, governor: gov,
+           curMHz: curKHz ? Math.floor(curKHz / 1000) : null, capMHz: capKHz ? Math.floor(capKHz / 1000) : null,
+           maxMHz: hwMax ? Math.floor(hwMax / 1000) : null, capPct,
+           availablePct: (idle !== null || capPct) ? Math.round((100 - (idle || 0)) * (capPct || 100) / 100) : null };
+}
+let _corePrev = null;
+const CLK_TCK = 100;                                   // Linux USER_HZ, the unit of /proc/<pid>/stat utime+stime
+function _coreUsage() {
+  let pid = null;
+  try { pid = parseInt(readFileSync(`${BTC_DATADIR}/bitcoind.pid`, 'utf8'), 10); } catch {}
+  if (!pid || !existsSync(`/proc/${pid}/stat`)) { _corePrev = null; return null; }
+  const st = _rd(`/proc/${pid}/stat`); if (!st) return null;
+  const f = st.slice(st.lastIndexOf(')') + 2).split(' ');
+  const jiff = parseInt(f[11], 10) + parseInt(f[12], 10), now = Date.now() / 1000;
+  let rssKiB = null, threads = null;
+  for (const l of (_rd(`/proc/${pid}/status`) || '').split('\n')) {
+    if (l.startsWith('VmRSS:')) rssKiB = parseInt(l.split(/\s+/)[1], 10);
+    else if (l.startsWith('Threads:')) threads = parseInt(l.split(/\s+/)[1], 10);
+  }
+  const out = { pid, rssKiB, threads, cpuPct: null, hostPct: null };   // cpuPct = % of ONE core · hostPct = % of the host
+  if (_corePrev && _corePrev.pid === pid && now > _corePrev.t) {
+    const core = (jiff - _corePrev.jiff) / CLK_TCK / (now - _corePrev.t) * 100;
+    out.cpuPct = +core.toFixed(1); out.hostPct = +(core / oscpus().length).toFixed(1);
+  }
+  _corePrev = { pid, jiff, t: now };
+  return out;
+}
 app.get('/api/system', async (req, res) => {
   const a = _cpuTimes();
   await new Promise(r => setTimeout(r, 150));
@@ -1494,7 +1551,8 @@ app.get('/api/system', async (req, res) => {
   res.json({ ok: true, cpuPct, cpuBusyJiffies: dt - di, cpuTotalJiffies: dt,   // exact deltas for the Σ sci surfaces
     load1: +loadavg()[0].toFixed(2), cores: oscpus().length,
     tempC, tempLabel, memUsedPct: Math.round((1 - freemem() / totalmem()) * 100),
-    memTotalGB: +(totalmem() / 1073741824).toFixed(1) });
+    memTotalGB: +(totalmem() / 1073741824).toFixed(1),
+    throttle: _throttle(), core: _coreUsage() });            // what the kernel is doing to the CPU · bitcoind's share
 });
 
 // Filesystem monitor — the drive the node's datadir lives on (here: external 2 TB).
@@ -1690,6 +1748,85 @@ app.get('/api/monit0r', (req, res) => {
 setInterval(warmCheap, Number(process.env.BANKON_WARM_MS) || 25000); warmCheap();
 setInterval(warmChain, 30000); warmChain();
 if (HAMMER) { setInterval(burstBlocks, 60000); burstBlocks(); }   // continuous burst only if opted in
+
+// ---- 🧹 HYGIENE — the console cleans up after itself, and after the node's log ----------------
+// Everything the console persists is bounded already (.feehistory / .monhistory ≈ 2 MB, node-census =
+// the addrman, .history = datadir locations, fast-nodes ≤ keep). debug.log is NOT bounded by Core
+// while `debug=net` is on (shrinkdebugfile only runs at startup, and only without -debug): on this
+// host it reached 8.4 GB. Policy: when debug.log exceeds BANKON_DEBUGLOG_MAX_MB (1024) keep the newest
+// BANKON_DEBUGLOG_KEEP_MB (64) as debug.log.1 and truncate the live file IN PLACE — copytruncate, like
+// logrotate: bitcoind's O_APPEND descriptor keeps writing at the new end; the lines written during the
+// copy are the only loss. Hourly check + one at startup. `-nodaemon` also mirrors every line into
+// journald (printtoconsole defaults ON without -daemon) — docs/operations.md: printtoconsole=0 + journal-cap.
+const DEBUGLOG_MAX = (Number(process.env.BANKON_DEBUGLOG_MAX_MB) || 1024) * 1048576;
+const DEBUGLOG_KEEP = (Number(process.env.BANKON_DEBUGLOG_KEEP_MB) || 64) * 1048576;
+const QT_HIST_DIR = process.env.BANKON_HISTORY_DIR || join(homedir(), '.bankon');
+let _hygLast = null;
+const _sz = p => { try { return statSync(p).size; } catch { return 0; } };
+const _run = (cmd, args, timeout = 120000) => new Promise(r =>
+  execFile(cmd, args, { timeout, maxBuffer: 1 << 20 }, (err, out, serr) =>
+    r({ ok: !err, out: (out || '').trim(), err: err ? String(serr || err.message || '').trim() : '' })));
+async function rotateDebugLog(force = false) {
+  const before = _sz(DEBUG_LOG);
+  if (!before || (!force && before < DEBUGLOG_MAX)) return { ok: true, rotated: false, bytes: before };
+  const t = await _run('bash', ['-c', 'tail -c "$1" -- "$2" > "$3" && truncate -s 0 -- "$2"',
+                                 'bash', String(DEBUGLOG_KEEP), DEBUG_LOG, DEBUG_LOG_1], 600000);
+  LOGQ.clear();
+  _hygLast = { at: Math.floor(Date.now() / 1000), before, kept: _sz(DEBUG_LOG_1), ok: t.ok, error: t.err || undefined };
+  if (t.ok) console.log(`[hygiene] debug.log ${(before / 1048576).toFixed(0)} MB → newest ${DEBUGLOG_KEEP / 1048576} MB kept as debug.log.1, live file truncated`);
+  return { ok: t.ok, rotated: t.ok, bytes: before, kept: _hygLast.kept, error: t.err || undefined };
+}
+setInterval(() => rotateDebugLog().catch(() => {}), 60 * 60 * 1000);
+setTimeout(() => rotateDebugLog().catch(() => {}), 90000);
+app.get('/api/hygiene', async (req, res) => {
+  const j = await _run('journalctl', ['--disk-usage'], 15000);
+  const jm = /take up (\S+)/.exec(j.out);
+  let printtoconsole = null;
+  try { const m = /^\s*printtoconsole\s*=\s*(\d)/m.exec(readFileSync(`${BTC_DATADIR}/bitcoin.conf`, 'utf8')); printtoconsole = m ? +m[1] : null; } catch {}
+  const qt = (() => { try { return readdirSync(QT_HIST_DIR).filter(f => /^\.history(\.\d+)?$/.test(f))
+                                   .map(f => ({ name: f, bytes: _sz(join(QT_HIST_DIR, f)) })); } catch { return []; } })();
+  const exportsBytes = (() => { try { return readdirSync(EXPORT_DIR).reduce((a, f) => a + _sz(join(EXPORT_DIR, f)), 0); } catch { return 0; } })();
+  res.json({ ok: true,
+    debugLog: { path: DEBUG_LOG, bytes: _sz(DEBUG_LOG), rotatedBytes: _sz(DEBUG_LOG_1), maxBytes: DEBUGLOG_MAX, keepBytes: DEBUGLOG_KEEP, lastRotate: _hygLast },
+    journal: { usage: jm ? jm[1] : null, bitcoindPrintsToJournal: printtoconsole !== 0 },   // -nodaemon ⇒ printtoconsole ON unless set
+    console: { feehistory: _sz(FEE_FILE), monhistory: _sz(MON_FILE), census: _sz(CENSUS_FILE), fastnodes: _sz(FAST_FILE), ddhistory: _sz(DDH_FILE) },
+    qt: { dir: QT_HIST_DIR, files: qt, bytes: qt.reduce((a, f) => a + f.bytes, 0) },
+    exports: { dir: EXPORT_DIR, bytes: exportsBytes } });
+});
+// ✂ trim now (keep the newest KEEP MB) — or 🔥 shred: shred(1) the rotated segment after trimming.
+app.post('/api/hygiene/debuglog', async (req, res) => {
+  if (!NODE_CONTROL) return res.status(403).json({ ok: false, error: 'node control disabled' });
+  const r = await rotateDebugLog(true);
+  if (req.body?.shred && existsSync(DEBUG_LOG_1)) {
+    const passes = Math.max(1, Math.min(35, Number(req.body?.passes) || 7));
+    const s = await _run('shred', ['-u', '-z', '-n', String(passes), DEBUG_LOG_1], 1800000);
+    r.shredded = s.ok; r.passes = passes; if (!s.ok) r.error = s.err;
+    r.note = 'the live debug.log is held open by bitcoind: it is truncated, not shredded — its old blocks stay on the disk until overwritten';
+  }
+  res.json(r);
+});
+// 🔥 NETWORK-ACTIVITY shred — every local record of WHO this node talked to, one action:
+// the Qt evidence trail (~/.bankon/.history*), the addrman census + measured-fast index, and the
+// net lines of debug.log (rotated out, then shredded). Kept on purpose: peers.dat (Core needs it),
+// favourite-nodes.json (your choice), the live debug.log (bitcoind holds it — truncated only).
+app.post('/api/hygiene/net-shred', async (req, res) => {
+  if (!NODE_CONTROL) return res.status(403).json({ ok: false, error: 'node control disabled' });
+  const passes = Math.max(1, Math.min(35, Number(req.body?.passes) || 7));
+  const files = [];
+  try { for (const f of readdirSync(QT_HIST_DIR)) if (/^\.history(\.\d+)?$/.test(f)) files.push(join(QT_HIST_DIR, f)); } catch {}
+  for (const f of [CENSUS_FILE, FAST_FILE]) if (existsSync(f)) files.push(f);
+  const log = await rotateDebugLog(true);
+  if (existsSync(DEBUG_LOG_1)) files.push(DEBUG_LOG_1);
+  const shredded = [], failed = [];
+  for (const f of files) {
+    const s = await _run('shred', ['-u', '-z', '-n', String(passes), f], 1800000);
+    if (s.ok) shredded.push(f); else failed.push({ file: f, error: s.err });
+  }
+  _census = { updatedAt: 0, count: 0, nets: {}, nodes: [] }; _knownTotal = null;   // forget it in memory too
+  res.json({ ok: failed.length === 0, passes, shredded, failed, debugLog: log,
+             kept: ['peers.dat (Core needs it to find peers)', 'favourite-nodes.json (your choice)',
+                    'the live debug.log (truncated only — bitcoind holds it open)'] });
+});
 
 app.listen(PORT, '127.0.0.1', () =>
   console.log(`BANKON Console on http://127.0.0.1:${PORT}  (read-only RPCs + node control + cache warming; full :8332 / pruned :8342)`));

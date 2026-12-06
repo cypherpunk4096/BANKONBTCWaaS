@@ -422,7 +422,10 @@ const RENDER={
             <option value="tip">blocks (UpdateTip)</option><option value="warn">warnings + errors</option></select>
           <button id="lcopy" title="copy the visible log to the clipboard">⧉ Copy</button>
           <button id="ldl" title="save the visible log as a file">⬇ Save view</button>
-          <a href="/api/log/export?lines=20000" class="muted" style="align-self:center" title="download the last 20,000 lines of debug.log as a file">⬇ export 20k lines</a>
+          <span class="muted" style="align-self:center">⬇ export the last
+            <a href="/api/log/export?lines=1000" title="quick look — the last 1,000 lines (≈ 150 KB)">1,000</a> ·
+            <a href="/api/log/export?lines=20000" title="default — the last 20,000 lines (≈ 3 MB, about 20 min of debug=net)">20,000</a> ·
+            <a href="/api/log/export?lines=200000" title="deep — the last 200,000 lines (≈ 30 MB)">200,000</a> lines</span>
         </div>
         <details style="margin-top:.4rem"><summary>Verbosity — debug categories <span class="muted" id="lsize" style="font-weight:400"></span></summary><div class="body">
           <p class="muted">Bitcoin Core's runtime <code>logging</code> RPC — tick a category and Apply to make the node
@@ -431,8 +434,37 @@ const RENDER={
           <div id="lcats" class="muted">loading…</div>
           <p style="margin:.5rem 0 0"><button id="lapply">Apply verbosity</button> <button id="lnone">all off</button> <span id="lvmsg" class="muted"></span></p>
         </div></details>
+        <details style="margin-top:.4rem"><summary>🧹 Hygiene — what BANKON keeps on disk, bounded <span class="muted" id="hygsum" style="font-weight:400"></span></summary><div class="body">
+          <div id="hygbody" class="muted">loading…</div>
+          <p style="margin:.5rem 0 0"><button id="hygtrim" title="keep the newest 64 MB of debug.log as debug.log.1 and truncate the live file (bitcoind keeps writing)">✂ trim debug.log now</button>
+            <button id="hygshred" title="shred(1) every local record of who this node talked to: the Qt evidence trail, the addrman census, the measured-fast index and the rotated debug.log — 7 overwrite passes + zero + unlink. peers.dat and your favourites stay.">🔥 shred network activity + log</button>
+            <span id="hygmsg" class="muted"></span></p>
+        </div></details>
         <div id="lstat" class="muted" style="margin:.4rem 0">—</div>
         <div id="llog" class="logpane" style="max-height:58vh">loading…</div>`;
+      const mb=b=>b==null?'—':(b/1048576).toFixed(b<10485760?2:0)+' MB';
+      const loadHyg=async()=>{
+        const r=await fetch('/api/hygiene').then(r=>r.json()).catch(()=>({ok:false}));
+        const b=document.getElementById('hygbody'), sm=document.getElementById('hygsum'); if(!b)return;
+        if(!r.ok){b.textContent='unavailable';return;}
+        const d=r.debugLog, lr=d.lastRotate;
+        if(sm)sm.textContent='· debug.log '+mb(d.bytes)+(r.journal.usage?' · journal '+r.journal.usage:'');
+        b.innerHTML='<div style="display:grid;grid-template-columns:max-content 1fr;gap:2px 12px">'+
+          '<b>debug.log</b><span>'+mb(d.bytes)+' live + '+mb(d.rotatedBytes)+' rotated · auto-trim above '+mb(d.maxBytes)+', keeps '+mb(d.keepBytes)+(lr?' · last trim '+new Date(lr.at*1000).toLocaleString()+' ('+mb(lr.before)+' → '+mb(lr.kept)+')':' · not trimmed yet')+'</span>'+
+          '<b>journald</b><span>'+(r.journal.usage||'—')+(r.journal.bitcoindPrintsToJournal?' · <span class="warn">bitcoind -nodaemon mirrors every log line here — set printtoconsole=0 in bitcoin.conf (docs/operations.md)</span>':' · bitcoind not mirrored (printtoconsole=0)')+'</span>'+
+          '<b>console</b><span>fees '+mb(r.console.feehistory)+' · monit0r '+mb(r.console.monhistory)+' · census '+mb(r.console.census)+' · fast index '+mb(r.console.fastnodes)+' · datadir history '+mb(r.console.ddhistory)+' — each bounded</span>'+
+          '<b>Qt evidence</b><span>'+mb(r.qt.bytes)+' in '+r.qt.files.length+' segment(s) · '+esc(r.qt.dir)+' (rotates at 5 MB, 20 segments)</span>'+
+          '<b>exports</b><span>'+mb(r.exports.bytes)+' · '+esc(r.exports.dir)+'</span></div>';
+      };
+      el.__loadHyg=loadHyg; loadHyg();
+      el.querySelector('#hygtrim').onclick=async()=>{const m=document.getElementById('hygmsg'); m.textContent='trimming…';
+        const r=await fetch('/api/hygiene/debuglog',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(r=>r.json()).catch(e=>({ok:false,error:String(e)}));
+        m.innerHTML=r.ok?'<span class="ok">✓ trimmed '+mb(r.bytes)+' → kept '+mb(r.kept)+' as debug.log.1</span>':'<span class="err">✗ '+esc(r.error||'failed')+'</span>'; loadHyg();};
+      el.querySelector('#hygshred').onclick=async()=>{
+        if(!confirm('SHRED every local record of who this node talked to?\n\nQt evidence trail · addrman census · measured-fast index · rotated debug.log — 7 overwrite passes + zero + unlink, unrecoverable.\nThe live debug.log is truncated (bitcoind holds it); peers.dat and favourites are kept.'))return;
+        const m=document.getElementById('hygmsg'); m.textContent='shredding (7 passes)…';
+        const r=await fetch('/api/hygiene/net-shred',{method:'POST',headers:{'content-type':'application/json'},body:'{"passes":7}'}).then(r=>r.json()).catch(e=>({ok:false,error:String(e)}));
+        m.innerHTML=r.ok?'<span class="ok">🔥 shredded '+r.shredded.length+' file(s), '+r.passes+' passes</span>':'<span class="err">✗ '+esc((r.failed||[]).map(f=>f.file+': '+f.error).join('; ')||r.error||'failed')+'</span>'; loadHyg();};
       el.querySelector('#lgo').onclick=searchLogs;
       el.querySelector('#lq').onkeydown=e=>{if(e.key==='Enter')searchLogs();};
       el.querySelector('#llive').onclick=setLogsLive;
@@ -552,7 +584,7 @@ const RENDER={
             <label class="muted" title="Bitcoin Core's net debug category — logs every peer connect/disconnect/message (runtime logging RPC, no restart)"><input type="checkbox" id="ovlv"/> verbose (net)</label>
             <button id="ovlcopy" title="copy the visible log to the clipboard">⧉ Copy</button>
             <button id="ovlsave" title="save the visible log as a file">⬇ Save</button>
-            <a class="muted" href="/api/log/export?lines=20000" title="download the last 20,000 lines of debug.log">export 20k</a>
+            <span class="muted">export last <a href="/api/log/export?lines=1000" title="quick look — 1,000 lines">1k</a> · <a href="/api/log/export?lines=20000" title="default — 20,000 lines (≈ 3 MB)">20k</a> · <a href="/api/log/export?lines=200000" title="deep — 200,000 lines (≈ 30 MB)">200k</a> lines</span>
             <span id="ovlmsg" class="muted"></span>
           </div>
           <div id="ovlog" class="logpane" style="width:420px;height:480px;max-width:100%;max-height:none;resize:both;overflow:auto">loading…</div>

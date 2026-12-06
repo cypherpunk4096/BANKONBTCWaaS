@@ -227,6 +227,10 @@ seen persists in one shared **`.history`** (`bankon-console/.history`, shared wi
 `GET /api/datadirs`) — an unplugged drive's datadir stays remembered (`⚪ offline`). Hygiene:
 **🗑 delete** (plain remove) or **🔥 shred** — a TRUE shred (`shred -u -z -n N`, choice of overwrite
 passes, **default 7**, plus a final zero pass) for when the location record itself is sensitive.
+**🔥 shred net + log** is the wider action (same passes): every local record of *who this node talked
+to* — the Qt evidence trail, the Console's addrman census + measured-fast index, and the net lines of
+`debug.log` (rotated out, then shredded; the live file is truncated because Core holds it open).
+`peers.dat` and favourites stay. It runs in the Console (`POST /api/hygiene/net-shred`).
 
 ### Control links & precedence
 BANKON control surfaces (Qt Control Center, the ₿UTTON, the Qt **🛠 Admin popup**'s
@@ -285,8 +289,10 @@ The Qt **🧊 ICE tab** (`bankon-qt/bankon_qt.py::IceTab`) adds, beside the CPU/
   (100 MB ceiling; `BANKON_HISTORY_MB`/`BANKON_HISTORY_KEEP`). Export CSV/JSON, **⧉ mint** the
   digest as an Ordinal/anchor (gas measured in SAT, then the tx is followed from the local node),
   and secure-erase via coreutils [shred(1)](https://manpages.debian.org/testing/coreutils/shred.1.en.html)
-  — 'care' (default) = 7 passes; wipe intensity casual / 93% / 100%. Price data is a separate public
-  store (`.pricehistory`). *(Distinct from the Console/GTK datadir-location `.history` in §D2.)*
+  — 'care' (default) = 7 passes; wipe intensity casual / 93% / 100%. **🔥 Shred net activity + log**
+  widens it to the Console's census + fast index and `debug.log`'s net lines in one action (§D2).
+  Price data is a separate public store (`.pricehistory`). *(Distinct from the Console/GTK
+  datadir-location `.history` in §D2.)*
 
 ---
 

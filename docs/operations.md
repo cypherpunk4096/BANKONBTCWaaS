@@ -144,3 +144,35 @@ bankon-core-resources.py peers default [--restart]  # back to your own maxconnec
 ```
 Lowering disconnects the excess live (inbound first); raising takes a restart (`restart`). The override
 is written into the managed block together with the dial level and wins over it. See docs/ICE.md §B4.
+
+## 🧹 Logs — bounded by the Console, mirrored nowhere
+
+Two things made the logs grow without bound on this host (found 2026-12-05):
+
+1. **`debug.log` is not bounded while `debug=net` is on.** Core's `shrinkdebugfile` only runs at
+   startup and only *without* `-debug`; the file reached **8.4 GB**. The Console now rotates it:
+   when it exceeds `BANKON_DEBUGLOG_MAX_MB` (1024) it keeps the newest `BANKON_DEBUGLOG_KEEP_MB`
+   (64) as `debug.log.1` and truncates the live file in place — copytruncate, like logrotate;
+   bitcoind's append descriptor keeps writing at the new end. Hourly check + one at startup. Every
+   log reader (sync tip, exports, the Net Log) falls back to `debug.log.1` right after a trim.
+2. **`bitcoind -nodaemon` also prints every line to stdout**, so journald held **4.1 GB** of
+   duplicate log (3.5 M lines/day) on the root disk. `printtoconsole=0` is now in `bitcoin.conf`
+   (applies on the next Core restart). Cap and vacuum the journal once, as root:
+   ```bash
+   pkexec ~/bankon-tools/bankon-core-resources.py journal-cap 512   # SystemMaxUse=512M drop-in + vacuum
+   ```
+
+`GET /api/hygiene` shows every bounded store; the Console's Logs tab has the **🧹 Hygiene**
+accordion (✂ trim · 🔥 shred network activity), the Qt I.C.E. evidence panel and the GTK ICE
+datadir row carry the same 🔥 shred.
+
+## ⚙ Host CPU throttle — what the kernel is doing, and your three choices
+
+`bankon-core-resources.py cpu` reports the host's processing power exactly as sysfs exposes it:
+`intel_powerclamp` **idle injection %** (the thermal governor force-idling every core — this is
+what reads as "100 % CPU" in `top` when the package is hot), the **cpufreq cap** and live MHz, and
+bitcoind's own consumption from `/proc` (CPU % of one core / of the host, RSS, threads). The Qt
+Overview's **processing power** tile shows it live; clicking the tile offers the three caps —
+`cpu set 60 | 80 | 100` (cool · balanced · full, the default) via polkit, written to every core's
+`scaling_max_freq`. The Core dial (above) is the lever for *bitcoind's* share; this is the lever for
+the *machine*.

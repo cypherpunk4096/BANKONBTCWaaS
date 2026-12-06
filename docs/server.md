@@ -130,7 +130,10 @@ Responses are `{ "ok": true, … }` or `{ "ok": false, "error": "…" }`.
 |---|---|
 | `GET/POST /api/monitor` | list / run whitelisted read-only terminal commands (bitcoin-cli + `debug.log`/system), each a fixed command key (no user input interpolated). |
 | `GET/POST /api/settings` | live rageRPC policy + circuit-breaker state / runtime tuning (node-control-gated). See [ragebtc.md](ragebtc.md). |
-| `GET /api/system` | host CPU %, load, temperature, memory (local reads, no node RPC). |
+| `GET /api/system` | host CPU %, load, temperature, memory **+ `throttle`** (`intel_powerclamp` idle injection %, cpufreq cap %, live/cap/max MHz, governor, `availablePct`) **+ `core`** (bitcoind pid, RSS KiB, threads, CPU % of one core and of the host — from `/proc`, rate between calls). Local reads, no node RPC. |
+| `GET /api/hygiene` | what BANKON keeps on disk and its bounds: debug.log live + rotated bytes, the auto-trim policy and last trim, journald usage (+ whether bitcoind mirrors into it), the console's own bounded logs, the Qt evidence trail, exports. |
+| `POST /api/hygiene/debuglog` | **✂ trim now** — keep the newest 64 MB as `debug.log.1`, truncate the live file in place (copytruncate; bitcoind keeps writing). `{ shred: true, passes }` also shred(1)s the rotated segment. Node-control-gated. |
+| `POST /api/hygiene/net-shred` | **🔥 network-activity shred** — shred(1) every local record of who this node talked to: `~/.bankon/.history*`, `node-census.json`, `fast-nodes.json`, and the net lines of debug.log (rotated out, then shredded). Kept: `peers.dat`, favourites, the live debug.log (truncated only). `{ passes }` (default 7). Node-control-gated. |
 | `GET /api/filesystem` | datadir disk usage. |
 | `GET /api/rage/status` · `POST /api/rage/handoff` | rage.pythai.net node-address handoff (see [ragebtc.md](ragebtc.md)). |
 

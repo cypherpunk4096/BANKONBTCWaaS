@@ -12,6 +12,11 @@ Used by the launcher slider, by I.C.E. (autonomous thermal backoff) and from the
     bankon-core-resources.py peers               → peer profile state (I.C.E. 🕸 Peers · load)
     bankon-core-resources.py peers set <N|minimal|lean|default|wide|max> [--blocksonly] [--restart]
     bankon-core-resources.py peers default       drop the peer override (your own maxconnections)
+    bankon-core-resources.py cpu                 → host processing power: idle injection (thermal
+                                                 clamp), frequency cap, live MHz, bitcoind's share
+    bankon-core-resources.py cpu set <60|80|100> cap the CPU frequency at that % of its maximum
+                                                 (cpufreq scaling_max_freq; pkexec prompt when not root)
+    bankon-core-resources.py journal-cap [MB]    (root) cap journald at MB (default 512) and vacuum now
 
 PEER profiles (maxconnections, independent of the dial level — the override wins over the level):
   🪶 minimal 8 + blocksonly   hyper-efficient: 8 outbound, no inbound, no tx relay (~90 % less
@@ -383,6 +388,140 @@ def enable_cgroup():
     return dict(ok=cpu_controller_available(), errors=errs, cpu_quota_available=cpu_controller_available())
 
 
+# ── host processing power: what the KERNEL is doing to the CPU, and bitcoind's share of it ──────
+_CPU_SYS = "/sys/devices/system/cpu"
+CPU_CAPS = {60: "cool", 80: "balanced", 100: "full"}        # the three client choices (100 = kernel default)
+
+
+def _read_int(path):
+    try:
+        with open(path) as f: return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _cpufreq_dirs():
+    out = []
+    for d in sorted(os.listdir(_CPU_SYS)) if os.path.isdir(_CPU_SYS) else []:
+        if re.fullmatch(r"cpu\d+", d) and os.path.isdir(os.path.join(_CPU_SYS, d, "cpufreq")):
+            out.append(os.path.join(_CPU_SYS, d, "cpufreq"))
+    return out
+
+
+def _powerclamp():
+    """intel_powerclamp: cur_state IS the % of time the kernel force-idles every core (thermal)."""
+    base = "/sys/class/thermal"
+    try:
+        for d in os.listdir(base):
+            if not d.startswith("cooling_device"): continue
+            try:
+                with open(os.path.join(base, d, "type")) as f: t = f.read().strip()
+            except OSError: continue
+            if t == "intel_powerclamp":
+                return _read_int(os.path.join(base, d, "cur_state")), _read_int(os.path.join(base, d, "max_state"))
+    except OSError:
+        pass
+    return None, None
+
+
+_CORE_PREV = {}
+def core_usage(prev=None):
+    """bitcoind's own consumption from /proc: CPU % (of ONE core, and of the host), RSS, threads.
+    Pass the previous sample back in to get a rate; the first call returns rss/threads only."""
+    pids = _pids()
+    if not pids: return None
+    pid = pids[0]
+    try:
+        with open(f"/proc/{pid}/stat") as f: st = f.read()
+        fields = st[st.rindex(")") + 2:].split()
+        jiff = int(fields[11]) + int(fields[12])               # utime + stime (fields 14, 15)
+        rss = thr = None
+        with open(f"/proc/{pid}/status") as f:
+            for l in f:
+                if l.startswith("VmRSS:"): rss = int(l.split()[1])
+                elif l.startswith("Threads:"): thr = int(l.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    now = time.monotonic(); clk = os.sysconf("SC_CLK_TCK")
+    out = dict(pid=pid, rssKiB=rss, threads=thr, jiffies=jiff, t=now, cpuPct=None, hostPct=None)
+    if prev and prev.get("pid") == pid and now > prev.get("t", now):
+        dt = now - prev["t"]
+        core = (jiff - prev["jiffies"]) / clk / dt * 100.0            # % of one core
+        out["cpuPct"] = round(core, 1); out["hostPct"] = round(core / NPROC, 1)
+    return out
+
+
+def cpu_state():
+    """Host processing power as the kernel exposes it — all exact sysfs integers, no estimates."""
+    idle, idle_max = _powerclamp()
+    if idle is not None: idle = max(0, idle)                # the driver reports -1 while it is not clamping
+    dirs = _cpufreq_dirs()
+    cur = [_read_int(os.path.join(d, "scaling_cur_freq")) for d in dirs]
+    cap = [_read_int(os.path.join(d, "scaling_max_freq")) for d in dirs]
+    hw_max = _read_int(os.path.join(dirs[0], "cpuinfo_max_freq")) if dirs else None
+    hw_min = _read_int(os.path.join(dirs[0], "cpuinfo_min_freq")) if dirs else None
+    gov = None
+    try:
+        with open(os.path.join(dirs[0], "scaling_governor")) as f: gov = f.read().strip()
+    except (OSError, IndexError): pass
+    cur = [c for c in cur if c]; cap = [c for c in cap if c]
+    cur_khz = sum(cur) // len(cur) if cur else None
+    cap_khz = min(cap) if cap else None
+    cap_pct = round(cap_khz / hw_max * 100) if cap_khz and hw_max else None
+    idle_pct = idle or 0
+    # available = what is left after the thermal idle injection, times the frequency cap
+    avail = round((100 - idle_pct) * (cap_pct or 100) / 100) if idle is not None or cap_pct else None
+    st = load_state()
+    return dict(nproc=NPROC, idleInjectPct=idle, idleInjectMax=idle_max, governor=gov,
+                curMHz=cur_khz // 1000 if cur_khz else None, capMHz=cap_khz // 1000 if cap_khz else None,
+                maxMHz=hw_max // 1000 if hw_max else None, minMHz=hw_min // 1000 if hw_min else None,
+                capPct=cap_pct, availablePct=avail, choices=CPU_CAPS, chosen=st.get("cpu_cap_pct"),
+                root_needed=os.geteuid() != 0)
+
+
+def set_cpu_cap(pct):
+    """Cap every core's frequency at pct % of its hardware maximum (cpufreq scaling_max_freq).
+    Needs root: re-execs itself through pkexec (GUI prompt) when called as the user."""
+    pct = int(pct)
+    if pct not in CPU_CAPS and not (20 <= pct <= 100): return dict(ok=False, error="pct must be 20..100")
+    if os.geteuid() != 0:
+        r = subprocess.run(["pkexec", os.path.abspath(__file__), "cpu", "set", str(pct)],
+                           capture_output=True, text=True, timeout=120)
+        try: return json.loads(r.stdout)
+        except ValueError: return dict(ok=False, error=(r.stderr or r.stdout).strip() or f"pkexec exit {r.returncode}")
+    dirs = _cpufreq_dirs(); done = 0; errs = []
+    for d in dirs:
+        hw_max = _read_int(os.path.join(d, "cpuinfo_max_freq")); hw_min = _read_int(os.path.join(d, "cpuinfo_min_freq")) or 0
+        if not hw_max: continue
+        khz = max(hw_min, hw_max * pct // 100)
+        try:
+            with open(os.path.join(d, "scaling_max_freq"), "w") as f: f.write(f"{khz}\n")
+            done += 1
+        except OSError as e:
+            errs.append(f"{d}: {e.strerror}")
+    st = load_state(); st["cpu_cap_pct"] = pct; save_state(st); _chown(STATE)
+    return dict(ok=done > 0 and not errs, cpus=done, capPct=pct, errors=errs, state=cpu_state())
+
+
+def journal_cap(mb=512):
+    """Cap journald's persistent store (bitcoind -nodaemon prints every log line there too) and
+    vacuum it to that size now. Root: re-execs through pkexec when called as the user."""
+    mb = int(mb)
+    if os.geteuid() != 0:
+        r = subprocess.run(["pkexec", os.path.abspath(__file__), "journal-cap", str(mb)],
+                           capture_output=True, text=True, timeout=300)
+        try: return json.loads(r.stdout)
+        except ValueError: return dict(ok=False, error=(r.stderr or r.stdout).strip() or f"pkexec exit {r.returncode}")
+    dd = "/etc/systemd/journald.conf.d"; os.makedirs(dd, exist_ok=True)
+    with open(os.path.join(dd, "10-bankon.conf"), "w") as f:
+        f.write(f"# bankon-core-resources journal-cap: bounded journal (bitcoind -nodaemon logs here too)\n"
+                f"[Journal]\nSystemMaxUse={mb}M\nRuntimeMaxUse=64M\n")
+    v = subprocess.run(["journalctl", f"--vacuum-size={mb}M"], capture_output=True, text=True, timeout=240)
+    subprocess.run(["systemctl", "restart", "systemd-journald"], check=False, timeout=60)
+    u = subprocess.run(["journalctl", "--disk-usage"], capture_output=True, text=True, timeout=30).stdout.strip()
+    return dict(ok=v.returncode == 0, capMB=mb, vacuum=(v.stderr or v.stdout).strip()[-300:], usage=u)
+
+
 def main(argv):
     if not argv or argv[0] in ("get", "status"):
         print(json.dumps(get(), indent=2)); return 0
@@ -396,6 +535,14 @@ def main(argv):
         st["pending_restart_peers"] = False; st["applied_peers"] = (st.get("peers") or {}).get("n"); st["applied_blocksonly"] = bool((st.get("peers") or {}).get("blocksonly"))
         save_state(st)
         print(json.dumps(dict(restart=r, pending_restart=False), indent=2)); return 0
+    if argv[0] == "cpu":
+        if len(argv) == 1:
+            a = core_usage(); time.sleep(1.0); b = core_usage(a)
+            print(json.dumps(dict(cpu_state(), core=b), indent=2)); return 0
+        if argv[1] == "set" and len(argv) > 2: print(json.dumps(set_cpu_cap(argv[2]), indent=2)); return 0
+        sys.exit("usage: cpu | cpu set <60|80|100>")
+    if argv[0] == "journal-cap":
+        print(json.dumps(journal_cap(argv[1] if len(argv) > 1 else 512), indent=2)); return 0
     if argv[0] == "peers":
         if len(argv) == 1: print(json.dumps(peers_state(), indent=2)); return 0
         if argv[1] == "default": print(json.dumps(clear_peers("--restart" in argv), indent=2)); return 0
