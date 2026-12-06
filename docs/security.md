@@ -56,7 +56,9 @@ and declares its capability **as it is, not as aspired**:
 - **Exposure is minimised the quantum-aware way:** keys are minted client-side and never leave the
   client; the node holds **watch-only** descriptors; BTC Standard wallets default to hash-protected
   Native SegWit outputs (the public key is revealed only when an output is spent); every receive
-  uses a fresh address — no address reuse, no long-lived exposed keys.
+  uses a fresh address — no address reuse, no long-lived exposed keys. Taproot (`bc1p`) is offered
+  with its distinction stated: the output *is* the key, exposed from funding — best classical
+  privacy, weakest quantum posture ([wallets.md](wallets.md#wallet-types--the-accurate-distinctions)).
 - **Symmetric / hash layer is PQC-baseline:** AES-256 + SHA-512 for backups and vault material
   (Grover halves it to ~128-bit — fine); descriptors and anchors use SHA-256 digests.
 - **Crypto-agility is shipped, not promised:** bankon-vault's hybrid custody binds the vault master

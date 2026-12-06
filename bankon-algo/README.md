@@ -40,3 +40,12 @@ server proxies algod.
 | `POST /api/broadcast` `{stxBase64}` | broadcast a client-signed txn |
 
 Build → sign → broadcast all happen with the signing **in the browser**; the server only relays public data.
+
+## Wallet types — the Algorand side of the ₿itcoin argument
+Algorand has **one account type**: an Ed25519 key pair whose **address is the public key** (base32 +
+checksum). Nothing is hash-protected — the key is on-chain from the first transaction. The
+mitigations are Algorand's own: **rekeying** (rotate the signing key under the same address),
+**multisig accounts** (threshold of Ed25519 keys, all public), and **Falcon** (FN-DSA) for the
+network's state proofs. That is exactly the question the ₿itcoin wallet chooser asks — *which key is
+on-chain, and when* ([docs/wallets.md](../docs/wallets.md)) — and why bankon-vault's quantum-native
+POC is Falcon, with **HAWK** and the other birds added only as they are standardised and verifiable.

@@ -96,6 +96,7 @@
           <li>Addresses start with <code>bc1q</code> — all-lowercase <i>bech32</i> format that catches typos before you send.</li>
           <li>Accepted by virtually every modern wallet and exchange.</li>
           <li>Derivation <code>m/84'/0'/0'</code> (BIP84).</li>
+          <li><span class="tag good">Key hidden until spend</span> The address is a <b>hash</b> of your public key (P2WPKH). Unspent coins show only the hash on-chain; the key itself appears the first time you spend. Under a quantum lens this is the <b>strongest single-sig posture</b> — as long as you never reuse an address.</li>
         </ul>
       </div>
     </details>
@@ -108,6 +109,7 @@
           <li><b>Cheapest for advanced spends</b> (multisig, smart-contract scripts); about the same as Native SegWit for ordinary sends.</li>
           <li>Addresses start with <code>bc1p</code> — <i>bech32m</i> format. Derivation <code>m/86'/0'/0'</code> (BIP86).</li>
           <li><span class="tag warn">Heads-up</span> A few older exchanges still can't <i>send</i> to <code>bc1p</code> addresses yet.</li>
+          <li><span class="tag warn">Key on-chain from day one</span> A Taproot output <b>is</b> the (tweaked) public key (P2TR) — it is visible the moment the coins arrive, not when you spend. Best <i>privacy</i> today; the <b>weakest quantum posture</b> of the three. Fine for spending wallets; think twice for coins you mean to hold for years.</li>
         </ul>
       </div>
     </details>
@@ -120,6 +122,18 @@
           <li>Its transactions are the largest, so it costs the <b>most in fees</b> to spend. There's no privacy or fee benefit over the newer types.</li>
           <li>Addresses start with <code>1</code> — <i>Base58</i> format. Derivation <code>m/44'/0'/0'</code> (BIP44).</li>
           <li>Only choose this if you must interoperate with very old software.</li>
+          <li><span class="tag good">Key hidden until spend</span> Also a hash (P2PKH) — the same quantum posture as Native SegWit, at a higher fee.</li>
+        </ul>
+      </div>
+    </details>
+    <details name="wallettype">
+      <summary>Multisig <span class="pfx">bc1q… (P2WSH)</span></summary>
+      <div class="body">
+        <span class="tag good">N-of-M cosigners</span><span class="tag good">Script hidden until spend</span><span class="tag info">API / offline client</span>
+        <ul>
+          <li>Several cosigners, a threshold to spend: <code>wsh(sortedmulti(N, …))</code>, derivation <code>m/48'/0'/0'/2'</code> (BIP48). Each cosigner shares only a <b>public</b> key; signing is done by each, offline, on the same PSBT.</li>
+          <li>The address is the <b>hash of the whole script</b> — every cosigner key stays hidden until a spend reveals the quorum that signed. Taproot multisig (MuSig2) would instead put one aggregate key on-chain: cheaper and more private, key exposed from funding.</li>
+          <li>Registered through <code>POST /api/wallet/multisig</code>; see <a href="https://github.com/cypherpunk4096/BANKONBTCWaaS/blob/main/docs/wallets.md" target="_blank">docs/wallets.md</a>.</li>
         </ul>
       </div>
     </details>
@@ -127,11 +141,16 @@
     <p><button id="gen">Generate my wallet</button></p>
 
     <details style="margin-top:.6rem">
-      <summary>🔬 Post-quantum option (Falcon) — <span class="muted">experimental</span></summary>
+      <summary>🔬 Post-quantum option (Falcon → HAWK, the birds) — <span class="muted">experimental</span></summary>
       <p class="muted" style="font-size:.85rem">Bitcoin signatures stay <b>secp256k1</b> (Tier-C — consensus-frozen,
       classical). This POC mints a <b>Falcon (FN-DSA)</b> post-quantum identity key for the quantum-native
-      path (CP2048-QR Tier-Q; the scheme Algorand went quantum-native with) — crypto-agile, alongside your
+      path (CP2048-QR Tier-Q; the lattice scheme Algorand fields for its state proofs) — crypto-agile, alongside your
       BTC key, never replacing it. The secret key is never sent to the server.</p>
+      <p class="muted" style="font-size:.85rem"><b>Where Algorand and ₿itcoin meet</b> is exactly this wallet-type argument: <i>which key is on-chain, and when</i>.
+      An Algorand address <b>is</b> its Ed25519 public key, exposed from the first transaction (rotate it with a <i>rekey</i>);
+      ₿itcoin lets you choose — hash-protected <code>bc1q</code> / <code>1…</code> hide the key until spend, Taproot <code>bc1p</code> shows it from funding.
+      Beyond Falcon the lineage continues with <b>HAWK</b> (a sibling lattice scheme on the module lattice isomorphism problem, no floating-point sampling — a NIST additional-signature
+      candidate, not yet a standard) and other birds; BANKON adds each as it is standardised and as a chain can verify it, never before.</p>
       <p><button id="pqcdemo" class="secondary">Run Falcon POC</button> <span id="pqcstat" class="muted"></span></p>
       <pre id="pqcout" class="muted" style="white-space:pre-wrap;font-size:.8rem"></pre>
     </details>

@@ -3,13 +3,36 @@
 BANKON wallets follow the **BTC Standard** (https://github.com/cypherpunk2048):
 non-custodial, client-side keys, BIP39/32 recovery, Native SegWit by default.
 
-## Wallet types
-| Type | Address | Fees | Notes |
-|------|---------|------|-------|
-| **Native SegWit** | `bc1q…` | lowest | recommended default (BTC Standard) |
-| **Taproot** | `bc1p…` | low | best privacy; some old exchanges can't send to it yet |
-| **Legacy** | `1…` | highest | maximum compatibility only |
-| **Multisig** | `bc1q…` (P2WSH) | — | N-of-M, `wsh(sortedmulti)` |
+## Wallet types — the accurate distinctions
+| Type | Address | Script | Fees | Key on-chain | Quantum posture | Notes |
+|------|---------|--------|------|--------------|-----------------|-------|
+| **Native SegWit** | `bc1q…` | P2WPKH (BIP84) | lowest | **hidden until spend** (hash of the key) | strongest single-sig — if addresses are never reused | recommended default (BTC Standard) |
+| **Taproot** | `bc1p…` | P2TR (BIP86) | low | **exposed from funding** (the output *is* the tweaked key) | weakest of the three; best classical privacy | some old exchanges can't send to it yet |
+| **Legacy** | `1…` | P2PKH (BIP44) | highest | hidden until spend | same as Native SegWit | maximum compatibility only |
+| **Multisig** | `bc1q…` | P2WSH `wsh(sortedmulti(N,…))` (BIP48) | per spend | **script hidden until spend**; the signing quorum is revealed then | each cosigner key hidden until spend | N-of-M; Taproot/MuSig2 multisig would expose one aggregate key from funding |
+
+**The one question behind every row: which key is on-chain, and when.** A hash-protected output
+reveals the public key only in the spending transaction, so an attacker with a cryptographically
+relevant quantum computer would have to act inside one block's window; a Taproot output reveals it
+the moment it is funded. Nothing here makes secp256k1 quantum-safe — it does not; it chooses how
+long the key is exposed. Rules that follow: **never reuse an address** (a spent `bc1q` address has
+revealed its key — the next deposit to it is as exposed as Taproot), prefer `bc1q` for coins held
+for years, use `bc1p` where its privacy and script efficiency matter today.
+
+### Where Algorand and ₿itcoin meet
+The same argument decides the Algorand twin ([bankon-algo](../bankon-algo/README.md)): an Algorand
+**address is its Ed25519 public key**, exposed from the first transaction — there is no hash-protected
+form; the mitigation is **rekeying** (rotate the signing key under the same address). Algorand fields
+**Falcon** (FN-DSA) for its state proofs, which is why bankon-vault's quantum-native POC is Falcon.
+
+### Beyond Falcon — HAWK and the other birds
+Falcon is being standardised as **FN-DSA** (NTRU lattices); **HAWK** is the next bird in that
+lattice lineage — a sibling scheme on a different hardness assumption (the module lattice isomorphism
+problem) that drops Falcon's floating-point Gaussian sampling — and is a NIST additional-signature
+**candidate, not a standard**. BANKON's rule for every bird: a scheme is
+offered as a signing option only when it is standardised **and** a chain can verify it; until then
+it appears as what it is — an identity/authorization key beside the classical one (see
+[security.md](security.md#quantum-posture--continued-compliance-cp2048-qr)).
 
 ## Create → receive → send (single-sig)
 1. **Create** — http://127.0.0.1:8088 → *Use BTC Standard defaults* → *Generate*. Write

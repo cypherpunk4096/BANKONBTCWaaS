@@ -22,6 +22,10 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
   wheel zoom, drag pan. Export menu = last 1k / 20k / 200k lines, labelled.
 - **⛓ keep ₿itcoin Core running when ₿ANKON closes** — explicit option (default ON); `bankon stop --core`.
 - **Docs:** quantum posture — continued CP2048-QR compliance stated honestly (docs/security.md).
+- **Wallet types, accurately distinguished** (WaaS UI + docs/wallets.md + bankon-algo README): which
+  key is on-chain and when — hash-protected `bc1q` / `1…` vs Taproot's key-from-funding vs P2WSH's
+  hidden script; where Algorand (address = Ed25519 key, rekeying, Falcon state proofs) meets ₿itcoin;
+  Falcon → HAWK and the other birds, each with its real standardisation status.
 
 ## 2026-10-28 — inbound without router admin: 🚇 reverse tunnel as a service · WaaS service onion · I2P
 
