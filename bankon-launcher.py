@@ -251,17 +251,14 @@ class Launcher:
         # DOCK / CALL — window choreography between the ₿UTTON and the Overview
         self.wmrow = Gtk.Box(spacing=6)
         dk = Gtk.Button(label="⚓ DOCK")
-        dk.set_tooltip_text("CLICK: dock the ₿UTTON onto the console's BOTTOM FOOTER "
-                            "(centred on the © / banner strip).\n"
-                            "PRESS AND HOLD: summon the console window to appear BEHIND the ₿UTTON.")
+        dk.set_tooltip_text("Click: park on the console's footer · Hold: console behind")
         dk.get_style_context().add_class("logmini")
         # two-mode gesture: short click vs press-and-hold (≥550 ms) — handled on press/release
         dk.connect("pressed", self._dock_pressed)
         dk.connect("released", self._dock_released)
         self.wmrow.pack_start(dk, True, True, 0)
         cl = Gtk.Button(label="📞 CALL")
-        cl.set_tooltip_text("Bring the Overview + Console here: moves the ₿ANKON window to the ₿UTTON, "
-                            "opens the web Console, then docks the ₿UTTON beside the Overview")
+        cl.set_tooltip_text("Bring ₿ANKON here, then dock")
         cl.get_style_context().add_class("logmini"); cl.connect("clicked", self.on_call)
         self.wmrow.pack_start(cl, True, True, 0)
         box.pack_start(self.wmrow, False, False, 0)
@@ -651,12 +648,12 @@ class Launcher:
         qt = self._find_overview()
         if qt is None:
             self.on_start(None)                # deploy; _await_console raises it behind + docks
-            self.status.set_text("⚓ hold — deploying the console behind the ₿UTTON…")
+            self.status.set_text("⚓ deploying…")
             self._await_console()
             return
         subprocess.run(["wmctrl", "-i", "-a", qt["id"]], check=False)   # raise the console…
         self.win.present()                                              # …₿UTTON back on top
-        self.status.set_text("⚓ hold — console summoned behind the ₿UTTON. Click DOCK to park on its banner.")
+        self.status.set_text("⚓ console behind · click DOCK to park")
 
     def on_dock(self, _b):
         qt = self._find_overview()
@@ -664,12 +661,12 @@ class Launcher:
             x, y = self._dock_pos(qt)
             self.win.move(x, y)
             self.win.present()                             # ₿UTTON floats above the console
-            self.status.set_text("⚓ ₿UTTON docked — on the console's bottom footer.")
+            self.status.set_text("⚓ docked")
         else:
             scr = Gdk.Screen.get_default()
             w, h = self.win.get_size()
             self.win.move(max(0, (scr.get_width() - w) // 2), max(0, scr.get_height() - h - 48))
-            self.status.set_text("⚓ Overview not found — docked to the screen's bottom footer instead.")
+            self.status.set_text("⚓ no ₿ANKON window · docked to the screen edge")
 
     def on_call(self, _b):
         bx, by = self.win.get_position()
@@ -679,7 +676,7 @@ class Launcher:
             # DEPLOY from the ₿UTTON: start the console; when its window appears it opens BEHIND
             # the ₿UTTON, and the ₿UTTON snaps to the DOCK position on top of it.
             self.on_start(None)
-            self.status.set_text("📞 CALL — deploying the console behind the ₿UTTON…")
+            self.status.set_text("📞 deploying…")
             self._await_console()
             return
         # bring the console TO the ₿UTTON: position it so the ₿UTTON sits at its right-hand side
@@ -689,7 +686,7 @@ class Launcher:
         subprocess.run(["wmctrl", "-i", "-r", qt["id"], "-e", f"0,{qx},{qy},-1,-1"], check=False)
         subprocess.run(["wmctrl", "-i", "-a", qt["id"]], check=False)
         self.win.present()                                 # console behind, ₿UTTON in front
-        self.status.set_text("📞 console called to the ₿UTTON — ₿UTTON docked on its right-hand side.")
+        self.status.set_text("📞 here · docked")
 
     def _await_console(self, tries=30):
         # poll for the console window after a CALL-deploy; when it appears: console behind,
@@ -703,11 +700,11 @@ class Launcher:
                 x, y = self._dock_pos(qt)
                 self.win.move(x, y)
                 self.win.present()                                             # …₿UTTON on top, docked
-                self.status.set_text("📞 console deployed behind the ₿UTTON — ₿UTTON in the DOCK position.")
+                self.status.set_text("📞 here · docked")
                 return False
             self._await_left -= 1
             if self._await_left <= 0:
-                self.status.set_text("console window did not appear — press DOCK once it is up.")
+                self.status.set_text("📞 no window yet · press DOCK when it is up")
                 return False
             return True
         GLib.timeout_add(1000, _poll)
