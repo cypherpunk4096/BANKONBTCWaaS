@@ -16,10 +16,10 @@ New here? Start with **[../README.md](../README.md)** then **[../USAGE.md](../US
 | Doc | Hook |
 |-----|------|
 | [architecture.md](architecture.md) | Multi-node design, non-custodial model, data flow |
-| [wallets.md](wallets.md) | Wallet types, BTC Standard, create → sign → send, multisig |
+| [wallets.md](wallets.md) | Wallet types **accurately distinguished** (which key is on-chain, and when · quantum posture · where Algorand meets ₿itcoin · Falcon → HAWK), BTC Standard, create → sign → send (to an address or an ENS name), multisig |
 | [airgapped-waas.md](airgapped-waas.md) | **Standalone & air-gapped WaaS** — decouple from diagnostics (`bankon waas`/`console`/`offline`), the vendored offline signer, the two-machine pattern |
 | [waas-beyond-core.md](waas-beyond-core.md) | **WaaS beyond Bitcoin Core** — the wallet-experience layer Core doesn't provide (payment requests/QR, contacts, air-gap PSBT transport, portfolio, notifications) + roadmap |
-| [api.md](api.md) | WaaS + Console HTTP API reference (quick per-endpoint) |
+| [api.md](api.md) | WaaS + Console HTTP API reference (quick per-endpoint) — incl. **ENS, the EVM connector** (`/api/ens/*`, send to `name.eth`) and the Console's `/api/hygiene` |
 | [server.md](server.md) | **Console server — complete reference** (RPC engine/circuit breaker, caching, IBD resilience, every endpoint, node control, security, config) |
 | [console.md](console.md) | The diagnostics Console (tabs, levels, RPC catalog, Network topology map, Net Log, node actions) |
 | [indexer.md](indexer.md) | **Indexes & the UTXO snapshot** — txindex/coinstatsindex/blockfilter, and `dumptxoutset`→`loadtxoutset` (assumeUTXO) export for other nodes |
@@ -32,7 +32,7 @@ New here? Start with **[../README.md](../README.md)** then **[../USAGE.md](../US
 | [/faq.html](../bankon-waas/public/faq.html) | **WaaS FAQ page** (:8088/faq.html) — custody, wallet types & SegWit, air-gapped signing, ordinals; split out of the create-wallet page so the flow stays lean |
 | [../bankonos/README.md](../bankonos/README.md) | **bankonOS installer** — sovereign workstation, multi-OS (Alpine/OpenBSD favoured, Debian-compatible), modular |
 | [origins.md](origins.md) | **Origins & lineage** — bankonme (founding vision) → … → cypherpunk2048; + [bankonme-archive.txt](bankonme-archive.txt) |
-| [security.md](security.md) | Non-custodial guarantees, auth, backups, offline client |
+| [security.md](security.md) | Non-custodial guarantees, auth, backups, offline client, **quantum posture — continued CP2048-QR compliance** |
 | [ICE.md](ICE.md) | **🧊 I.C.E.** — the TOOL: the wall between the network and the wallet (thermal scaling + RF AIRGAP + ufw) + the **blackICE** roadmap (🖤 blackICE the theme is unrelated) |
 | [operations.md](operations.md) | Launcher, systemd, monitoring, multi-node, pruning |
 | [testing.md](testing.md) | Sign / e2e / multisig / anchor test suites |
