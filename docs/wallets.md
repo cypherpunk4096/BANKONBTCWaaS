@@ -39,7 +39,9 @@ it appears as what it is — an identity/authorization key beside the classical 
    down the recovery phrase. Click *Register watch-only with BANKON*.
 2. **Receive** — use the displayed first address, or `GET /api/wallet/:name/receive`.
    Deposit BTC to it.
-3. **Send** — in the *Send bitcoin* panel: enter recipient + amount, pick a fee tier,
+3. **Send** — in the *Send bitcoin* panel: enter recipient (an address, or an **ENS name** such as
+   `yourname.eth` — the page shows the Bitcoin address it resolves to before anything is signed; a name
+   with no Bitcoin record is refused) + amount, pick a fee tier,
    paste your recovery phrase. *Prepare & sign locally* builds the PSBT on the node and
    **signs in your browser**; *Broadcast* relays the signed transaction.
 

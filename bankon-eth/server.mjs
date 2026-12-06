@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { ethrpc, ETH_RPC_URL, CHAINS } from './ethrpc.mjs';
 import { addWallet, listWallets, getWallet } from './registry.mjs';
+import * as ens from '../shared/ens.mjs';     // the EVM connector: bankon.eth + ENS, mainnet/sepolia
 
 const __dir = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -93,6 +94,23 @@ app.post('/api/broadcast', async (req, res) => {
 });
 
 // Node health — twin of the BTC/ALGO WaaS /api/health.
+// ---- ENS (shared/ens.mjs) — resolve / reverse / profile / identity; `network=mainnet|sepolia` ----
+app.get('/api/ens/resolve', async (req, res) => {
+  try { ok(res, await ens.resolve(req.query.name, req.query.network || 'mainnet')); }
+  catch (e) { res.status(400).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get('/api/ens/reverse', async (req, res) => {
+  try { ok(res, await ens.reverse(req.query.address, req.query.network || 'mainnet')); }
+  catch (e) { res.status(400).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get('/api/ens/profile', async (req, res) => {
+  try { ok(res, await ens.profile(req.query.name, req.query.network || 'mainnet')); }
+  catch (e) { res.status(400).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get('/api/ens/identity', async (req, res) => {
+  try { ok(res, { ...(await ens.identity(req.query.network || 'mainnet')), ensName: ens.BANKON_ENS_NAME }); }
+  catch (e) { res.status(502).json({ ok: false, error: String(e.message || e), ensName: ens.BANKON_ENS_NAME }); }
+});
 app.get('/api/health', async (req, res) => {
   try {
     const [block, chainId, client] = await Promise.all([

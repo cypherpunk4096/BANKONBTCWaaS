@@ -23,6 +23,7 @@ import { planAccumulation, quoteAll } from './aggregator.mjs';
 import { thorchainStatus } from './venues/thorchain.mjs';
 import { verifyDestination, requireSovereign, strictCustody, listOwnWallets } from './custody.mjs';
 import { quoteToll } from './facilitator.mjs';
+import { identity as ensIdentity } from '../shared/ens.mjs';
 
 const __dir = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -179,15 +180,18 @@ app.get('/api/dexy/custody/verify', async (req, res) => {
 // ── BANKON toll quote (golden ratio of gas → bankon.eth treasury) ────────────
 // Off-chain mirror of contracts/BankonToll.sol. Quote the toll before a client
 // sends any BANKON facilitation/bridge/mint tx. Pass ?gasFeeWei= or ?gasUnits=&gasPriceWei=.
-app.get('/api/dexy/facilitator/quote', (req, res) => {
+app.get('/api/dexy/facilitator/quote', async (req, res) => {
   try {
     const { gasFeeWei, gasUnits, gasPriceWei } = req.query;
     if (gasFeeWei == null && (gasUnits == null || gasPriceWei == null))
       return badRequest(res, 'pass gasFeeWei, or both gasUnits and gasPriceWei');
+    let treasury = null;
+    try { const id = await ensIdentity(); treasury = { ens: id.name, address: id.eth, source: id.source }; } catch (e) { treasury = { ens: 'bankon.eth', address: null, error: String(e.message || e) }; }
     ok(res, {
       source: 'BankonToll (on-chain contract mirror)',
       contract: 'dexy/contracts/BankonToll.sol',
       ...quoteToll({ gasFeeWei, gasUnits, gasPriceWei }),
+      treasury,                                              // resolved live from ENS, never hard-coded
     });
   } catch (e) { badRequest(res, String(e.message || e)); }
 });

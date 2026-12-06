@@ -13,6 +13,7 @@ import { collectOnce, stats, DATABASE_URL } from './node-collector.mjs';
 import { addWallet, listWallets, getWallet } from './registry.mjs';
 import { apiAuth, rateLimit } from '../shared/security.mjs';
 import { swapRouter } from './swap.mjs';
+import * as ens from '../shared/ens.mjs';     // the EVM connector: bankon.eth + ENS (public data, never a key)
 import { execFile as _execFile } from 'node:child_process';
 
 const __dir = dirname(fileURLToPath(import.meta.url));
@@ -263,12 +264,40 @@ app.get('/api/wallet/:name/verify', async (req, res) => {
 // Build an UNSIGNED PSBT for the client to sign offline. Server never signs.
 app.post('/api/wallet/:name/send', async (req, res) => {
   try {
-    const { to, amountBtc, feeRate } = req.body;
+    let { to, amountBtc, feeRate } = req.body;
     if (!to || !amountBtc) return res.status(400).json({ error: 'need {to, amountBtc}' });
+    let resolved = null;
+    if (ens.isEnsName(to)) {                                   // send to a NAME: its ENSIP-9 Bitcoin record (coin type 0)
+      const r = await ens.resolve(to);
+      if (!r.btc?.address) return res.status(400).json({ error: `${r.name} has no Bitcoin address record on ENS (${r.error || 'coin type 0 unset'}) — ask the holder to set one, or paste an address` });
+      resolved = { name: r.name, address: r.btc.address, source: r.source }; to = r.btc.address;
+    }
     const opts = feeRate ? { fee_rate: feeRate } : {};
     const r = await rpc('walletcreatefundedpsbt', [[], [{ [to]: amountBtc }], 0, opts], req.params.name);
-    ok(res, { psbt: r.psbt, fee: r.fee, note: 'Sign this PSBT on your device, then POST the signed tx hex to /api/broadcast.' });
+    ok(res, { psbt: r.psbt, fee: r.fee, to, resolved, note: 'Sign this PSBT on your device, then POST the signed tx hex to /api/broadcast.' });
   } catch (e) { fail(res, e); }
+});
+
+// ---- ENS — the EVM connector (shared/ens.mjs): bankon.eth and any name, read live, never a key ----
+// Mainnet by default; `network=sepolia` for the ENSv2 prototype names (agenticplace/marketspace).
+app.get('/api/ens/resolve', async (req, res) => {
+  try {
+    const r = await ens.resolve(req.query.name, req.query.network || 'mainnet');
+    const ct = req.query.coinType != null ? Number(req.query.coinType) : null;
+    ok(res, ct == null ? r : { ...r, address: ct === 60 ? r.eth : ct === 0 ? r.btc?.address ?? null : r.coins[ct] ?? null });
+  } catch (e) { res.status(400).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get('/api/ens/reverse', async (req, res) => {
+  try { ok(res, await ens.reverse(req.query.address, req.query.network || 'mainnet')); }
+  catch (e) { res.status(400).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get('/api/ens/profile', async (req, res) => {
+  try { ok(res, await ens.profile(req.query.name, req.query.network || 'mainnet')); }
+  catch (e) { res.status(400).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get('/api/ens/identity', async (req, res) => {           // BANKON's own name: bankon.eth
+  try { ok(res, { ...(await ens.identity(req.query.network || 'mainnet')), ensName: ens.BANKON_ENS_NAME }); }
+  catch (e) { res.status(502).json({ ok: false, error: String(e.message || e), ensName: ens.BANKON_ENS_NAME }); }
 });
 
 app.post('/api/broadcast', async (req, res) => {

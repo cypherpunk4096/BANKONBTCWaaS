@@ -71,6 +71,7 @@
     <div class="standard">
       <span class="badge">₿ BTC STANDARD</span>
       <span class="muted" style="margin-left:.4rem">non-custodial · client-side keys · BIP39/32 recovery · Native SegWit default</span>
+      <div id="ensid" class="muted" style="margin-top:.3rem;font-size:.85rem">🪪 bankon.eth <span class="muted">— reading ENS…</span></div>
       <div style="margin-top:.4rem">BANKON wallets follow the <b>BTC Standard</b> — your keys, your coins, verifiable on your own node.</div>
       <button id="usestd" class="secondary">Use BTC Standard defaults</button>
       <a href="https://github.com/cypherpunk2048" target="_blank" rel="noopener" style="margin-left:.6rem">read the standard ↗</a>
@@ -180,7 +181,8 @@
     <legend>💸 4 · Send bitcoin — signed on your device</legend>
     <p class="muted">BANKON builds an <b>unsigned</b> transaction on the node; your browser signs it with your recovery phrase; only the signed transaction is broadcast. Requires a funded wallet.</p>
     <label for="sto">To address</label>
-    <input id="sto" placeholder="bc1q… recipient" style="width:100%"/>
+    <input id="sto" placeholder="bc1q… recipient, or a name: yourname.eth" style="width:100%"/>
+    <div id="sens" class="muted" style="font-size:.8rem;min-height:1em"></div>
     <label for="samt">Amount (BTC)</label>
     <input id="samt" placeholder="0.0001" style="width:100%"/>
     <label>Network fee</label>
@@ -344,6 +346,22 @@
     } catch (e) { $('result').innerHTML = `<span class="warn">${e}</span>`; }
   };
 
+  // ---- ENS: a recipient typed as a name shows the Bitcoin address it resolves to BEFORE anything is signed ----
+  $('sto').addEventListener('change', async () => {
+    const v = $('sto').value.trim(), el = $('sens');
+    if (!/\.eth$/i.test(v)) return el.textContent = '';
+    el.textContent = `resolving ${v} on ENS…`;
+    const r = await fetch(`/api/ens/resolve?name=${encodeURIComponent(v)}`).then(r => r.json()).catch(e => ({ ok: false, error: String(e) }));
+    if (!r.ok) return el.innerHTML = `<span class="warn">${r.error}</span>`;
+    el.innerHTML = r.btc?.address ? `${r.name} → <code>${r.btc.address}</code> <span class="muted">(ENSIP-9 Bitcoin record · ${r.source.split(' (')[0]})</span>`
+                                  : `<span class="warn">${r.name} has no Bitcoin address record on ENS${r.eth ? ` (ETH ${r.eth.slice(0, 8)}… only)` : ''} — paste an address instead</span>`;
+  });
+  (async () => {                                              // the house name, read live: bankon.eth
+    const r = await fetch('/api/ens/identity').then(r => r.json()).catch(() => null);
+    const el = document.getElementById('ensid'); if (!el || !r) return;
+    el.innerHTML = r.ok && r.eth ? `🪪 <b>${r.ensName}</b> → ETH <code>${r.eth.slice(0, 10)}…</code>${r.btc?.address ? ` · BTC <code>${r.btc.address.slice(0, 12)}…</code>` : ' · <span class="muted">no BTC record yet</span>'} <span class="muted">(ENS, live)</span>`
+                                 : `🪪 <b>${r.ensName || 'bankon.eth'}</b> <span class="muted">— ENS unreachable</span>`;
+  })();
   // ---- Send: build unsigned PSBT (node) → sign locally → broadcast ----
   $('sprepare').onclick = async () => {
     const to = $('sto').value.trim(), amt = parseFloat($('samt').value), mn = $('smn').value.trim();
@@ -360,7 +378,7 @@
       $('sresult').textContent = 'Signing locally with your phrase…';
       signedHex = signPsbtBrowser(mn, current.type, r.psbt);
       $('sbroadcast').disabled = false;
-      $('sresult').innerHTML = `<span class="ok">Signed on your device (network fee ${r.fee} BTC). Review, then Broadcast.</span>`;
+      $('sresult').innerHTML = `<span class="ok">Signed on your device (network fee ${r.fee} BTC${r.resolved ? ` · to ${r.resolved.name} = ${r.resolved.address}` : ''}). Review, then Broadcast.</span>`;
     } catch (e) { $('sresult').innerHTML = `<span class="warn">${e.message || e}</span>`; }
   };
   // ---- registry: list registered wallets (public metadata) ----

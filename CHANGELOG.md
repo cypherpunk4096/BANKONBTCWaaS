@@ -22,6 +22,11 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
   wheel zoom, drag pan. Export menu = last 1k / 20k / 200k lines, labelled.
 - **⛓ keep ₿itcoin Core running when ₿ANKON closes** — explicit option (default ON); `bankon stop --core`.
 - **Docs:** quantum posture — continued CP2048-QR compliance stated honestly (docs/security.md).
+- **ENS — the EVM connector** (`shared/ens.mjs`, zero dependencies: own Keccak/namehash/DNS-encoding/bech32):
+  `bankon.eth` and any name through the ENS Universal Resolver (mainnet + Sepolia, ENSv1/v2/wildcard, CCIP-Read
+  reported honestly), aligned with agenticplace/marketspace; `/api/ens/resolve|reverse|profile|identity` on the
+  BTC WaaS and the ETH twin; send to `name.eth` via the ENSIP-9 Bitcoin record; DEXY's toll quote names the
+  treasury it resolves live. The WaaS stays its own module — the launcher and console never touch it.
 - **Wallet types, accurately distinguished** (WaaS UI + docs/wallets.md + bankon-algo README): which
   key is on-chain and when — hash-protected `bc1q` / `1…` vs Taproot's key-from-funding vs P2WSH's
   hidden script; where Algorand (address = Ed25519 key, rekeying, Falcon state proofs) meets ₿itcoin;

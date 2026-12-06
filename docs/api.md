@@ -55,6 +55,22 @@ Scannable QR of the BIP21 payment request (via `qrencode`). `svg` (default, `ima
 ```
 → `{ ok, psbt, fee, note }`. **The server never signs.**
 
+### ENS — the EVM connector (`shared/ens.mjs`)
+Public data read live through the ENS **Universal Resolver** (`0xeEeE…EeEe`, the same address on mainnet and
+Sepolia), aligned with [agenticplace/marketspace](https://github.com/agenticplace/marketspace): ENSv1 names
+(`bankon.eth` today), ENSv2 names (the Sepolia copy with `inft.bankon.eth`, `agent8004.bankon.eth`) and wildcard
+names resolve the same way; off-chain (CCIP-Read) names are reported as such. Mainnet by default, `network=sepolia`
+offered. Which Ethereum answers: `ENS_RPC_URL` / `ENS_RPC_URL_SEPOLIA` (`off` disables), else the local
+`ETH_RPC_URL` when its chain matches, else the documented public endpoints — every answer says its `source`.
+Answers are cached 10 min. The same routes exist on the BANKON.ETH twin (`:4448`). Never a key.
+- `GET /api/ens/resolve?name=bankon.eth[&network=sepolia][&coinType=0|60]` → `{ name, network, resolver, eth, btc:{address,scriptPubKey}|null, coins, texts, contenthash, source }` (`coinType` adds a flat `address`)
+- `GET /api/ens/reverse?address=0x…` → `{ address, name, verified }` — forward-checked
+- `GET /api/ens/profile?name=…` → marketspace's profile shape: `alias · description · avatar · url · agent-context · agent-endpoint[web|mcp|a2a]` (ENSIP-5/26)
+- `GET /api/ens/identity` → `resolve(bankon.eth)` (`BANKON_ENS_NAME`) — the house name, read live
+- **Send to a name:** `POST /api/wallet/:name/send` accepts `to: "yourname.eth"` and uses the name's ENSIP-9
+  Bitcoin record (coin type 0); the reply carries `resolved: { name, address, source }`, and the page shows the
+  address before anything is signed. A name without a Bitcoin record is refused, never guessed.
+
 ### POST `/api/broadcast` — broadcast a signed tx
 ```json
 { "hex":"0200000000…" }

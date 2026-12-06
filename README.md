@@ -209,6 +209,7 @@ bankon up | status | stop | doctor | install-core | qt
 | `bankon-backup.sh` | encrypted registry backup |
 | `geoip/` | offline GeoLite2 (Net Map / Geo Map — no external API at runtime) |
 | `shared/security.mjs` | API auth + rate limiting |
+| `shared/ens.mjs` | **the EVM connector** — bankon.eth + ENS (Universal Resolver, mainnet/Sepolia, ENSIP-9 Bitcoin records, ENSIP-26 agent profiles); send to `name.eth`; used by the WaaS, the ETH twin and DEXY — never by the launcher or console |
 | `systemd/` | service + timer units |
 | `docs/` | full documentation set |
 

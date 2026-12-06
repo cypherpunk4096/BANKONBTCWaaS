@@ -37,3 +37,10 @@ ETH_RPC_URL=https://your-rpc node server.mjs        # any EVM chain
 | `POST /api/broadcast` `{rawTx}` | broadcast a client-signed raw tx |
 
 Build → sign → broadcast with signing **in the browser**; the server only relays public data.
+
+## ENS — the EVM connector
+`../shared/ens.mjs` (shared with the BTC WaaS and DEXY): `GET /api/ens/resolve?name=&network=mainnet|sepolia`,
+`/api/ens/reverse?address=`, `/api/ens/profile?name=` (marketspace's ENSIP-26 agent profile), `/api/ens/identity`
+(`bankon.eth`). Reads go through the ENS Universal Resolver, so ENSv1, ENSv2 and wildcard names all work; the
+Sepolia network is offered because [agenticplace/marketspace](https://github.com/agenticplace/marketspace)'s
+prototype names live there (`agent-8004.agenticplace.eth`, the ENSv2 copy of `bankon.eth`). See docs/api.md.
