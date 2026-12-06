@@ -407,6 +407,21 @@ def goto_tab(widget, attr):
         pass
 
 
+def glow_disc(scene, x, y, r, color, alpha=120, z=-1.0):
+    """A soft radial-gradient disc (the glow under nodes, edges and the centre emblem)."""
+    g = QtGui.QRadialGradient(x, y, r)
+    c = QtGui.QColor(color); c.setAlpha(alpha); g.setColorAt(0.0, c)
+    c2 = QtGui.QColor(color); c2.setAlpha(int(alpha * 0.35)); g.setColorAt(0.45, c2)
+    c3 = QtGui.QColor(color); c3.setAlpha(0); g.setColorAt(1.0, c3)
+    it = scene.addEllipse(x - r, y - r, 2 * r, 2 * r, QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(g)); it.setZValue(z); return it
+
+
+def bez(p0, c, p1, t):
+    """Point on the quadratic Bézier p0→c→p1 at t (the Net Map's curved link lanes)."""
+    u = 1.0 - t
+    return (u * u * p0[0] + 2 * u * t * c[0] + t * t * p1[0], u * u * p0[1] + 2 * u * t * c[1] + t * t * p1[1])
+
+
 def link_quality(p):
     """Link QUALITY 0.25..1.0 from the peer's measured ping — one law for every map:
     ≤60 ms → 1.0 (crisp, bright), ≥600 ms → 0.25 (dim, diffuse). Unknown ping = 0.6."""
@@ -547,6 +562,54 @@ def cardgrid(fields):
     return w, labels
 
 
+class ElideLabel(QtWidgets.QLabel):
+    """A one-line label that never widens its parent: the text is elided to the width it is
+    given and the full text rides in the tooltip. Rich text (<span>) is kept when it fits."""
+    def __init__(self, text="", elide=QtCore.Qt.ElideRight):
+        super().__init__(text); self._elide = elide
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+    def setText(self, t):
+        super().setText(t); self.setToolTip(re.sub(r"<[^>]+>", "", t) if "<" in t else t)
+    def paintEvent(self, e):
+        t = self.text()
+        if "<" in t and ">" in t:                      # rich text: let QLabel render it
+            return super().paintEvent(e)
+        qp = QtGui.QPainter(self); r = self.contentsRect()
+        qp.setPen(self.palette().color(self.foregroundRole()))
+        qp.drawText(r, int(self.alignment()) | QtCore.Qt.AlignVCenter,
+                    self.fontMetrics().elidedText(t, self._elide, r.width()))
+
+
+class StatGrid(QtWidgets.QWidget):
+    """Key/value stats as compact TILES (name over value) that REFLOW to the width they get —
+    4 columns on a wide pane, 3 or 2 on a narrow one — instead of one tall form column that
+    leaves the right 60 % of the pane empty. `labels[k].setText(...)` is the whole API, so every
+    existing filler keeps working. Values elide to their tile and carry the full text as tooltip."""
+    TILE_W = 190
+    def __init__(self, fields):
+        super().__init__()
+        self.g = QtWidgets.QGridLayout(self); self.g.setContentsMargins(0, 0, 0, 0)
+        self.g.setHorizontalSpacing(10); self.g.setVerticalSpacing(2)
+        self.tiles, self.labels, self._cols = [], {}, 0
+        for k in fields:
+            t = QtWidgets.QWidget(); tl = QtWidgets.QVBoxLayout(t); tl.setContentsMargins(6, 3, 6, 3); tl.setSpacing(0)
+            t.setStyleSheet("QWidget{background:#0a121b;border:1px solid #0e2738;border-radius:5px}")
+            n = QtWidgets.QLabel(k); n.setStyleSheet("color:#5a6b7b;font-size:10px;border:0;background:transparent")
+            v = ElideLabel("…"); v.setStyleSheet("color:#eef3f8;font-size:12px;border:0;background:transparent")
+            tl.addWidget(n); tl.addWidget(v); self.tiles.append(t); self.labels[k] = v
+        self._relayout(3)
+    def _relayout(self, cols):
+        if cols == self._cols: return
+        self._cols = cols
+        for t in self.tiles: self.g.removeWidget(t)
+        for i, t in enumerate(self.tiles): self.g.addWidget(t, i // cols, i % cols)
+        for c in range(cols): self.g.setColumnStretch(c, 1)
+        for c in range(cols, 8): self.g.setColumnStretch(c, 0)
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._relayout(max(2, min(4, self.width() // self.TILE_W)))
+
+
 class Pow2SpinBox(QtWidgets.QSpinBox):
     """Accepts ANY value, but the ▲/▼ arrows jump between powers of two (8 → 16 → 32 …).
     Type 12 if you want 12; stepping up snaps to 16, down snaps to 8."""
@@ -575,8 +638,8 @@ class RunwayChart(QtWidgets.QWidget):
     INK, MUTED, FLOORC = "#c9d4e0", "#8aa0b4", "#f85149"
     def __init__(self):
         super().__init__()
-        self.setFixedHeight(128)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.setMinimumHeight(110)                 # grows with the datadir card (it sits beside the file list)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self.setMouseTracking(True)
         self._proj = None
         self.setVisible(False)
@@ -685,45 +748,45 @@ class OverviewTab(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
         outer = QtWidgets.QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 0)
-        topw = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(topw)
+        topw = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(topw); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(6)
+        # row 1: the sync bar carries its own caption; the launcher rides beside it (no footer row)
         self.bar = QtWidgets.QProgressBar(); self.bar.setMaximum(100000)
-        v.addWidget(QtWidgets.QLabel("<b>Sync</b>")); v.addWidget(self.bar)
-        box, self.f = cardgrid(["chain", "height", "headers", "verify %", "peers", "mempool txs",
-                                "size on disk", "IBD", "CPU %", "memory %", "load / temp"])
-        v.addWidget(box)
+        sr = QtWidgets.QHBoxLayout(); sr.setSpacing(6); sr.addWidget(self.bar, 1)
+        self.launchbtn = QtWidgets.QPushButton("⧉ Launcher")
+        self.launchbtn.setToolTip("Open the ₿ANKON launcher (start/stop Core + ₿ANKON, live logs, ICE)")
+        self.launchbtn.clicked.connect(self._open_launcher); sr.addWidget(self.launchbtn); v.addLayout(sr)
+        # row 2: the stats as reflowing tiles — the whole width, a third of the height of the old form
+        box = StatGrid(["chain", "height", "headers", "verify %", "peers", "mempool txs",
+                        "size on disk", "IBD", "CPU %", "memory %", "load / temp"])
+        self.f = box.labels; v.addWidget(box)
         # --- Datadir diagnostic: the disk ₿ANKON is attached to (works even when the node is down) ---
         fs = QtWidgets.QFrame(); fs.setStyleSheet("QFrame{border:1px solid #0e3d57;border-radius:6px}")
         fl = QtWidgets.QVBoxLayout(fs)
         hh = QtWidgets.QHBoxLayout()
         fh = QtWidgets.QLabel("💾 Datadir — the disk ₿ANKON is attached to"); fh.setStyleSheet("color:#F7931A;font-weight:700;border:0")
-        hh.addWidget(fh, 1)
+        hh.addWidget(fh)
+        # the path shares the header row (elided, full path in the tooltip) instead of its own line
+        self.fspath = ElideLabel("…", QtCore.Qt.ElideMiddle)
+        self.fspath.setStyleSheet("color:#8aa0b4;font-family:monospace;font-size:10px;border:0")
+        self.fspath.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse); hh.addWidget(self.fspath, 1)
         self.fsopen = QtWidgets.QPushButton("Open folder"); self.fsopen.setObjectName("secondary")
         self.fsopen.setToolTip("Open the datadir in the file manager"); self.fsopen.clicked.connect(self._open_datadir); hh.addWidget(self.fsopen)
         fl.addLayout(hh)
-        self.fspath = QtWidgets.QLabel("path: …"); self.fspath.setStyleSheet("color:#8aa0b4;font-family:monospace;font-size:10px;border:0")
-        self.fspath.setWordWrap(True); self.fspath.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse); fl.addWidget(self.fspath)
         self.fsbar = QtWidgets.QProgressBar(); self.fsbar.setMaximum(1000); self.fsbar.setFormat("disk …"); fl.addWidget(self.fsbar)
         self.fscomp = QtWidgets.QLabel("measuring…"); self.fscomp.setStyleSheet("color:#c9d4e0;font-family:monospace;font-size:11px;border:0")
         self.fscomp.setWordWrap(True); fl.addWidget(self.fscomp)
-        self.runchart = RunwayChart(); fl.addWidget(self.runchart)   # hidden until a projection exists
-        # the ACTUAL files at the datadir path
+        # runway chart and the datadir's files SIDE BY SIDE: width is plentiful, height is not
+        body = QtWidgets.QHBoxLayout(); body.setSpacing(8)
+        self.runchart = RunwayChart(); body.addWidget(self.runchart, 3)   # hidden until a projection exists
         self.fsfiles = QtWidgets.QTreeWidget(); self.fsfiles.setColumnCount(3)
-        self.fsfiles.setHeaderLabels(["file / dir", "size", "modified"]); self.fsfiles.setMaximumHeight(180)
+        self.fsfiles.setHeaderLabels(["file / dir", "size", "modified"]); self.fsfiles.setMinimumHeight(90)
         self.fsfiles.setRootIsDecorated(False); self.fsfiles.setAlternatingRowColors(True)
         self.fsfiles.setStyleSheet("QTreeWidget{border:1px solid #14405c;border-radius:4px;background:#05080d;"
-                                   "color:#d6e3ef;font-family:monospace;font-size:11px}")
-        self.fsfiles.itemDoubleClicked.connect(self._reveal_file); fl.addWidget(self.fsfiles)
+                                   "alternate-background-color:#0a121b;color:#d6e3ef;font-family:monospace;font-size:11px}")
+        self.fsfiles.itemDoubleClicked.connect(self._reveal_file); body.addWidget(self.fsfiles, 2)
+        fl.addLayout(body, 1)
         self._datadir_real = None
-        v.addWidget(fs)
-        # footer: dock the GTK launcher + copyright
-        foot = QtWidgets.QHBoxLayout()
-        self.launchbtn = QtWidgets.QPushButton("⧉ Launcher")
-        self.launchbtn.setToolTip("Open the ₿ANKON launcher (start/stop Core + ₿ANKON, live logs, ICE)")
-        self.launchbtn.clicked.connect(self._open_launcher); foot.addWidget(self.launchbtn)
-        foot.addStretch(1)
-        cpr = QtWidgets.QLabel("© 2026 ₿ANKON — all rights preserved")
-        cpr.setStyleSheet("color:#5a6b7b;font-size:10px"); foot.addWidget(cpr)
-        v.addLayout(foot); v.addStretch()
+        v.addWidget(fs, 1)
         # --- ₿itcoin Core log — RESIZABLE (drag the splitter divider) + verbose toggle + copy/export ---
         logw = QtWidgets.QWidget(); ll = QtWidgets.QVBoxLayout(logw); ll.setContentsMargins(0, 4, 0, 0); ll.setSpacing(3)
         lh = QtWidgets.QHBoxLayout()
@@ -922,7 +985,7 @@ class OverviewTab(QtWidgets.QWidget):
     def _fill_fs(self, d):
         if not d or not d.get("ok"): return
         self._datadir_real = d.get("realPath") or d.get("datadir")
-        self.fspath.setText("path:  " + (self._datadir_real or "—"))
+        self.fspath.setText(self._datadir_real or "—")
         df = d.get("df") or {}
         if df.get("size"):
             used, size, avail = df.get("used", 0), df.get("size", 1), df.get("avail", 0)
@@ -2298,6 +2361,14 @@ class NetworkMapTab(QtWidgets.QWidget):
             b.raise_(); self._zbtns.append(b)
         # EXPLORE mode: back-to-default overlay button (top-left, only while exploring)
         self._explore = None; self._cloud = []
+        self.legend = QtWidgets.QLabel(self.view)
+        self.legend.setText("<span style='color:#F7931A'>●</span> in &nbsp;<span style='color:#16C784'>●</span> out &nbsp;"
+                            "<span style='color:#FFD37A'>◯</span> ★ favourite &nbsp;<span style='color:#F7931A'>◯</span> inbound &nbsp;"
+                            "<span style='color:#9F6BFF'>🧅</span> onion &nbsp;<span style='color:#2dd4bf'>🌀</span> i2p &nbsp;"
+                            "size = live B/s · glow = traffic share · outer orbit = fast ping")
+        self.legend.setStyleSheet("QLabel{background:rgba(8,16,26,0.82);color:#8aa0b4;border:1px solid #14405c;"
+                                  "border-radius:6px;padding:3px 7px;font-size:10px}")
+        self.legend.adjustSize()
         self.backbtn = QtWidgets.QPushButton("⬅ local view", self.view)
         self.backbtn.setToolTip("Return to the default presentation — local node → connected peers with live traffic")
         self.backbtn.move(10, 10)
@@ -2544,6 +2615,8 @@ class NetworkMapTab(QtWidgets.QWidget):
     def _place_zoom(self):
         x = self.view.width() - 42
         for i, b in enumerate(self._zbtns): b.move(x, 10 + i * 36)
+        lg = getattr(self, "legend", None)
+        if lg is not None: lg.adjustSize(); lg.move(10, self.view.height() - lg.height() - 10)
     def eventFilter(self, obj, ev):
         if obj is self.view and ev.type() == QtCore.QEvent.Resize:
             self._place_zoom(); self._place_down()
@@ -2666,21 +2739,24 @@ class NetworkMapTab(QtWidgets.QWidget):
         for k, ln in enumerate(self._links):
             x, y, pin, pout = ln[0], ln[1], ln[2], ln[3]
             q = ln[4] if len(ln) > 4 else 0.6
+            bend = ln[5] if len(ln) > 5 else 0.0
             dx, dy = x - c0x, y - c0y
             L = math.hypot(dx, dy) or 1.0
-            ux, uy = dx / L, dy / L                            # unit vector centre → peer
+            nx, ny = -dy / L, dx / L                           # lane normal (same as the drawn curves)
             for frac, col, inbound in ((pin, ORANGE, True), (pout, GREEN, False)):
                 if frac <= 0: continue
+                sign = 1.0 if inbound else -1.0
+                ctrl = (c0x + dx * 0.5 + nx * bend * sign, c0y + dy * 0.5 + ny * bend * sign)
                 npk = 1 + int(round(2 * frac)); spd = 0.6 + 2.4 * frac; rad = 2.0 + 3.0 * frac
                 alpha = int(110 + 145 * q)
-                tlen = (8 + 18 * frac) * (0.55 + 0.45 * q)     # quality link = tighter tail
-                bdir = 1.0 if inbound else -1.0                # tail points BEHIND the head
+                tlen = (0.03 + 0.06 * frac) * (0.55 + 0.45 * q)   # tail length as a fraction of the curve
+                bdir = 1.0 if inbound else -1.0                # tail points BEHIND the head (toward the peer for IN)
                 for j in range(npk):
                     t = (self._phase * spd + j / npk + k * (0.13 if inbound else 0.17)) % 1.0
                     tt = 1.0 - t if inbound else t             # inbound heads run peer → centre
-                    px, py = c0x + dx * tt, c0y + dy * tt
-                    mx_, my_ = px + ux * tlen * 0.45 * bdir, py + uy * tlen * 0.45 * bdir
-                    tx, ty = px + ux * tlen * bdir, py + uy * tlen * bdir
+                    px, py = bez((c0x, c0y), ctrl, (x, y), tt)
+                    mx_, my_ = bez((c0x, c0y), ctrl, (x, y), max(0.0, min(1.0, tt + tlen * 0.45 * bdir)))
+                    tx, ty = bez((c0x, c0y), ctrl, (x, y), max(0.0, min(1.0, tt + tlen * bdir)))
                     self._anim.append(self.scene.addLine(px, py, mx_, my_,
                         QtGui.QPen(QtGui.QColor(col.red(), col.green(), col.blue(), int(alpha * 0.50)), rad * 0.9)))
                     self._anim.append(self.scene.addLine(mx_, my_, tx, ty,
@@ -2865,6 +2941,10 @@ class NetworkMapTab(QtWidgets.QWidget):
             return
         peers = self._peers or []; stale = self._pstale; n = max(1, len(peers)); R = 250
         pyramid = getattr(self, "_layout", "radial") == "pyramid"
+        # deep-space backdrop: a radial wash that lifts the centre and darkens the rim (vignette)
+        bg = QtGui.QRadialGradient(0, 0 if not pyramid else -200, 640)
+        bg.setColorAt(0.0, QtGui.QColor("#0b1a2a")); bg.setColorAt(0.55, QtGui.QColor("#060c14")); bg.setColorAt(1.0, QtGui.QColor("#020407"))
+        self.scene.setBackgroundBrush(QtGui.QBrush(bg))
         # centre of the topology: origin for radial; the PYRAMID APEX (top) in pyramid mode
         c0x, c0y = (0.0, -300.0) if pyramid else (0.0, 0.0)
         self._c0 = (c0x, c0y)
@@ -2908,8 +2988,20 @@ class NetworkMapTab(QtWidgets.QWidget):
                     ang = -math.pi / 2 + phase + 2 * math.pi * rank / m
                     k = 1.0 + (0.12 if rank % 2 else 0.0)                 # stagger neighbours
                     pos[idx] = (A * k * math.cos(ang), B * k * math.sin(ang))
-            shell(fast, 340, 222, 0.0)
-            shell(slow, 205, 142, math.pi / max(1, len(slow)))     # half-spoke phase: between outer spokes; clear of the centre text
+            vw, vh = max(1, self.view.viewport().width()), max(1, self.view.viewport().height())
+            asp = max(0.62, min(0.98, vh / vw))                       # orbits follow the pane: tall pane → rounder
+            OA, OB, IA, IB = 330, int(330 * asp), 200, int(200 * asp)
+            shell(fast, OA, OB, 0.0)
+            shell(slow, IA, IB, math.pi / max(1, len(slow)))     # half-spoke phase: between outer spokes; clear of the centre text
+            # the two shells drawn as ORBITS: faint elliptical rings + a soft band, so the layout's
+            # meaning (outer = fast ping, inner = slow) is visible even before a label is read
+            for (A, B, lab, alpha) in ((OA, OB, f"fast · ping ≤ {med * 1000:.0f} ms" if med else "fast", 70), (IA, IB, "slow", 50)):
+                band = self.scene.addEllipse(-A * 1.06, -B * 1.06, 2 * A * 1.06, 2 * B * 1.06, QtGui.QPen(QtCore.Qt.NoPen),
+                                             QtGui.QBrush(QtGui.QColor(0, 191, 255, 7))); band.setZValue(-3)
+                ring = self.scene.addEllipse(-A, -B, 2 * A, 2 * B, QtGui.QPen(QtGui.QColor(0, 191, 255, alpha), 1.0, QtCore.Qt.DashLine)); ring.setZValue(-2.5)
+                tl = self.scene.addSimpleText(lab); tl.setBrush(QtGui.QColor(0, 191, 255, 150)); tl.setScale(0.7)
+                tl.setPos(A * 0.72, -B * 0.72 - 14); tl.setZValue(-2)
+            glow_disc(self.scene, 0, 0, 120, "#F7931A", 28, z=-2.8)          # the centre's ambient warmth
         # faint outer cloud = every node our addrman knows (the "all nodes" backdrop)
         if self._known:
             step = max(1, len(self._known) // 240)
@@ -2922,8 +3014,10 @@ class NetworkMapTab(QtWidgets.QWidget):
                 else:
                     ang = 2 * math.pi * (i * 0.61803398875 % 1.0)   # golden-angle scatter
                     rr = (i % 7) * 6                                  # beyond the outer shell, same ellipse
-                    cx, cy = (CR + 90 + rr) * math.cos(ang), (CR * 0.72 + rr) * math.sin(ang)
-                self.scene.addEllipse(cx - 1.3, cy - 1.3, 2.6, 2.6, QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(QtGui.QColor(90, 150, 180, 90)))
+                    cx, cy = (CR + 60 + rr) * math.cos(ang), (CR * 0.86 + rr) * math.sin(ang)
+                sz = 1.0 + (i * 7 % 5) * 0.5; al = 45 + (i * 13 % 7) * 14            # varied size & brightness: a starfield, not a grid
+                hue = (90, 150, 180) if i % 4 else (0, 191, 255)
+                st_ = self.scene.addEllipse(cx - sz / 2, cy - sz / 2, sz, sz, QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(QtGui.QColor(*hue, al))); st_.setZValue(-2)
         # pyramid tier separators + per-tier legend: each row is a traffic rank band — label it
         for _ti, (ty, idxs) in enumerate(tiers):
             tw2 = 150 * (_ti + 1) / 2 + 90
@@ -2934,12 +3028,19 @@ class NetworkMapTab(QtWidgets.QWidget):
         # our node — accurate name + LIVE aggregate throughput (getnettotals deltas): the orange ▼
         # figure is exactly what flows INTO this node, green ▲ exactly what leaves. At the pyramid
         # APEX in pyramid mode, centre otherwise.
-        self.scene.addEllipse(c0x - 30, c0y - 30, 60, 60, QtGui.QPen(QtGui.QColor("#F7931A"), 3), QtGui.QBrush(QtGui.QColor("#1a1200")))
-        t = self.scene.addText(self._bankon_name()); t.setDefaultTextColor(QtGui.QColor("#F7931A"))
-        t.setScale(0.95)
-        t.setPos(c0x - t.boundingRect().width() * 0.95 / 2, c0y - 30 - t.boundingRect().height() * 0.95 if pyramid else c0y + 32)
+        glow_disc(self.scene, c0x, c0y, 78, "#F7931A", 110, z=1)               # layered emblem: glow → ring → core → ₿
+        self.scene.addEllipse(c0x - 36, c0y - 36, 72, 72, QtGui.QPen(QtGui.QColor(247, 147, 26, 70), 6)).setZValue(2)
+        core_g = QtGui.QRadialGradient(c0x - 10, c0y - 12, 40); core_g.setColorAt(0, QtGui.QColor("#3a2600")); core_g.setColorAt(1, QtGui.QColor("#120b00"))
+        self.scene.addEllipse(c0x - 30, c0y - 30, 60, 60, QtGui.QPen(QtGui.QColor("#F7931A"), 2.5), QtGui.QBrush(core_g)).setZValue(3)
+        bt = self.scene.addSimpleText("₿"); bf = QtGui.QFont(); bf.setPixelSize(34); bf.setBold(True); bt.setFont(bf)
+        bt.setBrush(QtGui.QColor("#F7931A")); bt.setPos(c0x - bt.boundingRect().width() / 2, c0y - bt.boundingRect().height() / 2 - 1); bt.setZValue(4)
+        t = self.scene.addText(self._bankon_name()); t.setDefaultTextColor(QtGui.QColor("#FFD9A0"))
+        t.setScale(0.95); t.setZValue(4)
+        t.setPos(c0x - t.boundingRect().width() * 0.95 / 2, c0y - 38 - t.boundingRect().height() * 0.95 if pyramid else c0y + 36)
+        _pr = t.boundingRect(); _pl = self.scene.addRect(t.x() - 4, t.y() + 1, _pr.width() * 0.95 + 8, _pr.height() * 0.95 - 2,
+                                                         QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(QtGui.QColor(5, 8, 13, 170))); _pl.setZValue(3.5)
         tin, tout = self._tot_rate or (0.0, 0.0)
-        ry = (c0y + 34) if pyramid else (c0y + 32 + t.boundingRect().height() * 0.95)
+        ry = (c0y + 40) if pyramid else (c0y + 36 + t.boundingRect().height() * 0.95)
         ti = self.scene.addSimpleText(f"▼ in  {fmt_rate(tin)}")
         ti.setBrush(QtGui.QColor("#F7931A")); ti.setScale(0.85)
         ti.setPos(c0x - ti.boundingRect().width() * 0.85 - 4, ry)
@@ -2958,8 +3059,17 @@ class NetworkMapTab(QtWidgets.QWidget):
             # directional lanes: IN data = bitcoin orange, OUT data = candle green (width ∝ share)
             fin = p.get('bytesrecv', 0) / maxr; fout = p.get('bytessent', 0) / maxs
             ox, oy = -dy / dl * 2.2, dx / dl * 2.2                  # perpendicular lane offset
-            self.scene.addLine(c0x + ox, c0y + oy, x + ox, y + oy, QtGui.QPen(QtGui.QColor(247, 147, 26, 190), 1 + 5 * fin))
-            self.scene.addLine(c0x - ox, c0y - oy, x - ox, y - oy, QtGui.QPen(QtGui.QColor(22, 199, 132, 190), 1 + 5 * fout))
+            # CURVED lanes: in and out bow away from each other (a lens), each drawn as a soft
+            # wide glow under a crisp core line — width ∝ share of bytes in that direction
+            bend = 0.10 * dl                                         # control-point offset ⟂ to the spoke
+            q = link_quality(p)
+            for (sign, colr, f_) in ((+1, (247, 147, 26), fin), (-1, (22, 199, 132), fout)):
+                cx_, cy_ = c0x + dx * 0.5 + ox / 2.2 * bend * sign, c0y + dy * 0.5 + oy / 2.2 * bend * sign
+                path = QtGui.QPainterPath(QtCore.QPointF(c0x, c0y)); path.quadTo(cx_, cy_, x, y)
+                wcore = 0.8 + 4.5 * f_
+                self.scene.addPath(path, QtGui.QPen(QtGui.QColor(*colr, int(22 + 40 * f_)), wcore + 7)).setZValue(-1.2)
+                self.scene.addPath(path, QtGui.QPen(QtGui.QColor(*colr, int(60 + 60 * f_)), wcore + 2.5)).setZValue(-1.1)
+                self.scene.addPath(path, QtGui.QPen(QtGui.QColor(*colr, int(120 + 110 * q)), wcore)).setZValue(-1.0)
             # packets carry only ACTUAL live traffic: per-direction B/s measured between polls,
             # on an ABSOLUTE log scale — dot density/speed correlate with this link's real rate.
             ri, ro = self._rates.get(p.get("addr"), (0.0, 0.0))
@@ -2983,20 +3093,29 @@ class NetworkMapTab(QtWidgets.QWidget):
             if promoted: pen = QtGui.QPen(QtGui.QColor("#FFD37A"), 3)          # ★ favourite = gold ring
             elif inbound: pen = QtGui.QPen(QtGui.QColor("#F7931A"), 2)         # inbound = orange ring
             else: pen = QtGui.QPen(QtGui.QColor("#14405c"), 1)
-            self.scene.addEllipse(x - r, y - r, 2 * r, 2 * r, pen, QtGui.QBrush(col))
-            self._hits.append((x, y, r, p)); self._links.append((x, y, pin, pout, link_quality(p)))
+            glow_disc(self.scene, x, y, r * 2.6, col, int(60 + 120 * max(frac, pin, pout)), z=0.5)
+            body = QtGui.QRadialGradient(x - r * 0.35, y - r * 0.4, r * 1.4)
+            body.setColorAt(0.0, col.lighter(165)); body.setColorAt(0.6, col); body.setColorAt(1.0, col.darker(170))
+            self.scene.addEllipse(x - r, y - r, 2 * r, 2 * r, pen, QtGui.QBrush(body)).setZValue(1)
+            self._hits.append((x, y, r, p)); self._links.append((x, y, pin, pout, link_quality(p), bend))
             # Core reports an inbound onion/i2p peer as the local proxy socket (127.0.0.1:port) — say which
             # privacy network it really came over, so the label never reads as "a local process"
             _net = p.get('network') or ''
             _tag = {"onion": "🧅 onion ", "i2p": "🌀 i2p ", "cjdns": "cjdns "}.get(_net, "")
-            lbl = self.scene.addText(_tag + p.get('addr', '')[:24] + "\n" + p.get('subver', '').replace('/', ''))
-            lbl.setDefaultTextColor(QtGui.QColor("#FFD37A") if selected else QtGui.QColor("#d6e3ef")); lbl.setScale(0.75)
+            _ncol = {"onion": "#9F6BFF", "i2p": "#2dd4bf", "ipv6": "#0284C7"}.get(_net, "#eef3f8")
+            lbl = QtWidgets.QGraphicsTextItem(); self.scene.addItem(lbl); lbl.setZValue(2.1)
+            lbl.setHtml(f"<span style='color:{'#FFD37A' if selected else _ncol};font-weight:600'>{_tag}{p.get('addr', '')[:24]}</span>"
+                        f"<br><span style='color:#7f93a6;font-size:9px'>{p.get('subver', '').replace('/', '')[:30]}</span>")
+            lbl.setScale(0.75)
             if pyramid:
                 lbl.setPos(x - lbl.boundingRect().width() * 0.75 / 2, y + r + 2)
             elif i in getattr(self, "_inner", ()):                 # inner (slow) shell: label under the node
                 lbl.setScale(0.65); lbl.setPos(x - lbl.boundingRect().width() * 0.65 / 2, y + r + 1)
             else:                                                   # outer (fast) shell: label outward
-                lbl.setPos(x + (12 if dx >= 0 else -110), y - 8)
+                lbl.setPos(x + (r + 6 if dx >= 0 else -(r + 6) - lbl.boundingRect().width() * 0.75), y - 10)
+            _lr = lbl.boundingRect(); _sc = lbl.scale()
+            _pl = self.scene.addRect(lbl.x(), lbl.y() + 2, _lr.width() * _sc, _lr.height() * _sc - 4,
+                                     QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(QtGui.QColor(5, 8, 13, 150))); _pl.setZValue(2.0)
         # Log-based connection ACTIVITY ring — shows the node dialing peers even when getpeerinfo is
         # RPC-choked, so the map is never empty during IBD. connected=green · failed=red · inbound=blue.
         acts = [e for e in (self._act or []) if e.get("kind") in ("connected", "failed", "inbound", "disconnect")]
@@ -3033,6 +3152,12 @@ class NetworkMapTab(QtWidgets.QWidget):
     def resizeEvent(self, e):
         if not self._user_zoom: self._fitview()
         super().resizeEvent(e)
+        # the orbit aspect follows the pane: redraw once the resize settles (not per drag step)
+        t = getattr(self, "_resize_t", None)
+        if t is None:
+            t = self._resize_t = QtCore.QTimer(self); t.setSingleShot(True); t.setInterval(180)
+            t.timeout.connect(lambda: (not self._explore) and self._redraw())
+        t.start()
 
 
 class GlobeWidget(QtWidgets.QWidget):
