@@ -157,7 +157,8 @@ Two things made the logs grow without bound on this host (found 2026-12-05):
    log reader (sync tip, exports, the Net Log) falls back to `debug.log.1` right after a trim.
 2. **`bitcoind -nodaemon` also prints every line to stdout**, so journald held **4.1 GB** of
    duplicate log (3.5 M lines/day) on the root disk. `printtoconsole=0` is now in `bitcoin.conf`
-   (applies on the next Core restart). Cap and vacuum the journal once, as root:
+   (applied by the Core restart of 2026-12-06 00:26 MST — the journal has received **zero**
+   bitcoind lines since). Cap and vacuum the journal once, as root:
    ```bash
    pkexec ~/bankon-tools/bankon-core-resources.py journal-cap 512   # SystemMaxUse=512M drop-in + vacuum
    ```
@@ -176,3 +177,28 @@ Overview's **processing power** tile shows it live; clicking the tile offers the
 `cpu set 60 | 80 | 100` (cool · balanced · full, the default) via polkit, written to every core's
 `scaling_max_freq`. The Core dial (above) is the lever for *bitcoind's* share; this is the lever for
 the *machine*.
+
+## ↻ Console restart — what the logs show (observed 2026-12-06)
+
+```bash
+systemctl --user stop bankon-console     # exit: "Stopping…", "Stopped…", "Consumed Ns CPU time" — SIGTERM, no error lines
+systemctl --user start bankon-console    # startup: the banner line, then "[rageBTC] datadir discovery: N found in …ms"
+journalctl --user -u bankon-console -o short-iso --since -10min
+```
+
+- **Exit** is immediate and silent: the unit is `Type=simple`, systemd sends SIGTERM, the process
+  ends with `code=killed, signal=TERM`, port 8090 is released at once. No shutdown hook is needed —
+  every store the console writes is append-only JSONL or a whole-file rewrite, so a kill mid-write
+  loses at most one line.
+- **Startup** prints one banner line, then the datadir discovery result (~15–20 s on this host: it
+  probes external volumes). Cache warmers start immediately; the hygiene check runs 90 s in (it logs
+  only when it rotates). A `[console] route … failed` or `unhandledRejection` line is the thing to
+  look for — none appeared.
+- **`/api/health` reads `busy`** for a while after a start that coincides with Core's own warm-up:
+  Core answers `-28 Verifying blocks…` (HTTP 500), the rageRPC breaker backs off (18 s → 34 s …) and
+  serves cache, and the pill flips to `running` when Core finishes. `/api/synctip` is log-based and
+  answers immediately — including right after a debug.log trim (it reads `debug.log.1`).
+- **Other user units are visible in the same journal.** The restart surfaced `algorand.service`
+  crash-looping (restart counter 67,135: `/home/luvai/algorand-node/algod` does not exist) and
+  `algorand-dashboard.service` failing — not BANKON, but a journal flood and a CPU tick every few
+  seconds; `systemctl --user disable --now algorand algorand-dashboard` stops it.
