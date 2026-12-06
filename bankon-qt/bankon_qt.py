@@ -856,7 +856,19 @@ class OverviewTab(QtWidgets.QWidget):
         self.fscomp.setWordWrap(True); fl.addWidget(self.fscomp)
         # runway chart and the datadir's files SIDE BY SIDE: width is plentiful, height is not
         body = QtWidgets.QHBoxLayout(); body.setSpacing(8)
-        self.runchart = RunwayChart(); body.addWidget(self.runchart, 3)   # hidden until a projection exists
+        # the CHART DESK (chartdesk.py — a module): 💾 runway is its first page; 🪙 ₿ price (the whole
+        # CoinGecko free tier as chooser options), ⛽ fees and 🕸 network are analysis series with the
+        # studies — EMA ribbon · Bollinger · volume · MACD · RSI — each with three sane settings.
+        from chartdesk import ChartDesk, PRICE_CHOOSER
+        self.runchart = RunwayChart()
+        self.desk = ChartDesk(QtCore.QSettings("BANKON", "bankon-qt"), menu_fn=choice_menu)
+        self.desk.add_page("runway", "💾 runway", self.runchart)
+        self.desk.add_series("price", "🪙 ₿ price", chooser=PRICE_CHOOSER)
+        self.desk.add_series("fees", "⛽ fees", chooser={"days": [(1, "24 h"), (7, "7 d"), (30, "30 d")]}, unit="sat/vB")
+        self.desk.add_series("net", "🕸 network", chooser={"days": [(1, "24 h"), (3, "3 d"), (7, "7 d")]}, unit="B/s")
+        self.desk.request.connect(self._desk_request); self._vs_loaded = False
+        self.desk.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)   # the strip never squeezes the file list
+        body.addWidget(self.desk, 3)
         self.fsfiles = QtWidgets.QTreeWidget(); self.fsfiles.setColumnCount(3)
         self.fsfiles.setHeaderLabels(["file / dir", "size", "modified"]); self.fsfiles.setMinimumHeight(90)
         self.fsfiles.setRootIsDecorated(False); self.fsfiles.setAlternatingRowColors(True)
@@ -1087,6 +1099,48 @@ class OverviewTab(QtWidgets.QWidget):
         zone = f" ({d['tempLabel']})" if d.get("tempLabel") else ""
         self.f["load / temp"].setText((f"{load:.2f}" if load is not None else "—")
                                       + (f"  ·  {fmt_temp(temp)}{zone}" if temp is not None else ""))
+    # ── the chart desk asks for a series: fetch off the UI thread, hand back a chartdesk.Series ──
+    @staticmethod
+    def _pfmt(v, vs):
+        if vs == "sats": return f"{int(round(v)):,}"
+        if vs in ("btc", "eth", "xau", "xag"): return f"{v:,.6f}"
+        return f"{v:,.2f}"
+    def _desk_request(self, key, params):
+        from chartdesk import Series
+        fail = lambda e: self.desk.set_series(key, None, f"✗ {str(e)[:100]}")
+        if key == "price":
+            feed = getattr(self.window(), "price", None)
+            if feed is None or not feed.enabled:
+                self.desk.set_series(key, None, "🪙 ₿ price is OFF — click the toolbar chip to opt in (CoinGecko free tier, public data, hourly)"); return
+            kind, days, vs = params.get("kinds", "prices"), params.get("days", 30), params.get("vs", "usd")
+            fmt = lambda v, vs=vs: self._pfmt(v, vs)
+            def work():
+                from services import price_service as P
+                mc = P.market_chart(days, vs)
+                if kind == "ohlc":
+                    return Series(key, f"₿/{vs.upper()} candles", P.ohlc(days, vs), kind="candles", volume=mc["total_volumes"], unit=vs.upper(), fmt=fmt)
+                label = {"prices": "₿ price", "total_volumes": "₿ 24 h volume", "market_caps": "₿ market cap"}.get(kind, kind)
+                return Series(key, f"{label} ({vs.upper()})", mc.get(kind) or [], volume=mc["total_volumes"] if kind == "prices" else None, unit=vs.upper(), fmt=fmt)
+            spawn_fn(work, lambda s_: self.desk.set_series(key, s_), fail)
+            if not self._vs_loaded:                       # every quote currency the free tier knows → the chooser
+                self._vs_loaded = True
+                spawn_fn(lambda: __import__("services.price_service", fromlist=["x"]).supported_vs_currencies(),
+                         lambda lst: self.desk.extend_chooser("price", "vs", lst), lambda _e: None)
+        elif key == "fees":
+            hours = int(params.get("days", 7)) * 24
+            def work():
+                rows = (fetch_json(f"/api/fees?hours={hours}") or {}).get("series") or []
+                return Series(key, "next-block fee (e1)", [(r["t"], r["e1"]) for r in rows if r.get("e1") is not None],
+                              unit="sat/vB", fmt=lambda v: f"{v:,.1f}", lines={"6-block fee (e6)": [(r["t"], r.get("e6")) for r in rows]})
+            spawn_fn(work, lambda s_: self.desk.set_series(key, s_, "" if s_.points else "no fee samples yet — the Console logs one every 5 min"), fail)
+        elif key == "net":
+            hours = int(params.get("days", 1)) * 24
+            def work():
+                from services import netuse
+                ser = netuse.series(netuse.load(hours), 240)            # (t, inBps, outBps, peers)
+                return Series(key, "▼ data in", [(t, i) for t, i, o, _p in ser], unit="B/s", fmt=fmt_rate,
+                              lines={"▲ data out": [(t, o) for t, i, o, _p in ser]})
+            spawn_fn(work, lambda s_: self.desk.set_series(key, s_, "" if s_.points else "no network samples yet — ₿ANKON logs one a minute"), fail)
     # ── entering a display opens its tweaks — three choices, sane default marked ──
     def _power_menu(self, tile):
         th = (self._last_sys or {}).get("throttle") or {}
@@ -6817,7 +6871,8 @@ class AdminWindow(QtWidgets.QWidget):
         for text, src in (("🌍 Geo Map tab", main.geo_chk),
                           ("⟲ SPINTRADE (consent-gated)", main.spin_chk),
                           ("◐ invert theme", main.inv_chk),
-                          ("🖤 blackICE theme", main.blackice_chk)):
+                          ("🖤 blackICE theme", main.blackice_chk),
+                          ("⛓ keep ₿itcoin Core running when ₿ANKON closes (default ON)", main.keepcore_chk)):
             tv.addWidget(self._mirror_chk(text, src))
         rrow = QtWidgets.QHBoxLayout()
         rrow.addWidget(QtWidgets.QLabel("↻ auto-refresh"))
@@ -7166,6 +7221,14 @@ class Main(QtWidgets.QMainWindow):
         self.blackice_chk.setToolTip("blackICE theme — transparent fields, black font, thin prominent black outline "
                                      "on every field (mutually exclusive with ◐ invert).")
         self.blackice_chk.toggled.connect(self._toggle_blackice); bar.addWidget(self.blackice_chk)
+        # ⛓ keeping ₿itcoin Core up to date is part of the purpose: the node is its own systemd unit and
+        # keeps running when this UI closes (default). Mirrored in the 🛠 Admin popup; off = stop it on exit.
+        self.keepcore_chk = QtWidgets.QCheckBox(" ⛓ keep Core running")
+        self.keepcore_chk.setChecked(QtCore.QSettings("BANKON", "bankon-qt").value("core/keepalive", "true") == "true")
+        self.keepcore_chk.setToolTip("ON (default): ₿itcoin Core keeps syncing when ₿ANKON closes — it runs as its own user service.\n"
+                                     "OFF: closing ₿ANKON also stops Core (systemctl --user stop bitcoind, else bitcoin-cli stop).")
+        self.keepcore_chk.toggled.connect(lambda on: QtCore.QSettings("BANKON", "bankon-qt").setValue("core/keepalive", "true" if on else "false"))
+        self.keepcore_chk.hide()                        # lives in the Admin popup, not the crowded toolbar
         adm = QtWidgets.QPushButton("🛠 Admin")
         adm.setToolTip("Open the ADMIN popup — every toggle + admin actions in one resizable window,\n"
                        "with ⚓ DOCK / 📞 CALL choreography (launcher-style) so it and the console\n"
@@ -7377,6 +7440,11 @@ class Main(QtWidgets.QMainWindow):
         except Exception: pass
         for t in self.findChildren(QtCore.QTimer):    # child-widget timers (map pulse, globe spin, oracle throb)
             try: t.stop()
+            except Exception: pass
+        if not self.keepcore_chk.isChecked():          # the operator chose: closing ₿ANKON stops Core too
+            try:
+                r = subprocess.run(["systemctl", "--user", "stop", "bitcoind"], capture_output=True, timeout=20)
+                if r.returncode != 0: subprocess.Popen([str(Path(BTC_BIN) / "bitcoin-cli"), "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception: pass
         # Recommend wiping the public .history before leaving (it's a public record of connectivity).
         # One quick prompt — not a blocking wipe. Honors the ICE 'auto-wipe on exit' choice.

@@ -166,6 +166,13 @@ case "$cmd" in
     pkill -f "bankon-algo/server.mjs" 2>/dev/null && ok "ALGO WaaS stopped" || warn "ALGO WaaS not running"
     pkill -f "bankon-eth/server.mjs" 2>/dev/null && ok "ETH WaaS stopped" || warn "ETH WaaS not running"
     pkill -f "dexy/server.mjs" 2>/dev/null && ok "DEXY stopped" || warn "DEXY not running"
+    # keeping ₿itcoin Core up to date is part of the purpose: the node is its own service and keeps
+    # running when BANKON stops. `bankon stop --core` stops it too (systemd unit first, then RPC).
+    if [ "${2:-}" = "--core" ]; then
+      systemctl --user stop bitcoind 2>/dev/null && ok "Bitcoin Core stopped (unit)" || { bitcoin-cli stop >/dev/null 2>&1 && ok "Bitcoin Core stopping (RPC)" || warn "Bitcoin Core not running"; }
+    else
+      echo "   ⛓ Bitcoin Core keeps running (its own service) — 'bankon stop --core' stops it as well"
+    fi
     ;;
   status)
     if node_running; then

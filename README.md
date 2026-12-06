@@ -116,6 +116,14 @@ whether it is the **live RPC truth** or a **log-window event count**, because th
   and leak verdicts at `/api/fees` and `/api/monit0r`. Measured locally — never an
   external API.
 - **Watchdog + doctor** — `bankon-monitor.sh` (systemd timer) and `bankon doctor`.
+- **⛓ Core keeps running when the UI is off.** Keeping Bitcoin Core up to date is part of the
+  purpose of these diagnostics: `bitcoind` is its own user service (linger on), `bankon stop`
+  stops only BANKON, and the Qt 🛠 Admin popup's *keep ₿itcoin Core running* toggle (default ON)
+  decides whether closing the app stops the node too (`bankon stop --core` from the CLI).
+- **Quantum-aware, declared honestly** — BANKON keeps to the cypherpunk4096 / CP2048-QR
+  quantum-aware examples: classical BTC signing stated as such, hash-protected outputs, no address
+  reuse, PQC-baseline symmetric layer, hybrid ML-KEM / ML-DSA custody in bankon-vault. See
+  [docs/security.md](docs/security.md#quantum-posture--continued-compliance-cp2048-qr).
 
 ## Exact BANKON creation
 

@@ -202,3 +202,15 @@ journalctl --user -u bankon-console -o short-iso --since -10min
   crash-looping (restart counter 67,135: `/home/luvai/algorand-node/algod` does not exist) and
   `algorand-dashboard.service` failing — not BANKON, but a journal flood and a CPU tick every few
   seconds; `systemctl --user disable --now algorand algorand-dashboard` stops it.
+
+## ⛓ Bitcoin Core keeps running when the UI is off (the option)
+
+Keeping ₿itcoin Core up to date is part of the purpose of the diagnostics, so the node is **not**
+tied to any BANKON surface: `bitcoind.service` is a user unit with `loginctl enable-linger` on, it
+starts at boot and survives logout; `bankon stop`, closing the Qt app, the GTK ₿UTTON's STOP and
+the Console's own restarts all leave it running. The choice is explicit:
+
+- **Qt 🛠 Admin popup → "⛓ keep ₿itcoin Core running when ₿ANKON closes"** — ON by default
+  (QSettings `core/keepalive`). OFF = closing the app runs `systemctl --user stop bitcoind`
+  (RPC `stop` as the fallback).
+- **CLI:** `bankon stop` keeps Core; `bankon stop --core` stops it as well.

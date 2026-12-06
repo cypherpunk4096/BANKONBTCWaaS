@@ -1,0 +1,407 @@
+"""chartdesk — the interactive chart DESK: one module, TradingView-grade readings, in-house QPainter.
+
+    desk = ChartDesk()                                  # a widget: strip of series + studies above a canvas
+    desk.add_page("runway", "💾 runway", some_widget)   # an external page lives in the same desk
+    desk.add_series("price", "🪙 ₿ price", chooser=PRICE_CHOOSER)
+    desk.request.connect(lambda key, params: ...)       # the host fetches → desk.set_series(key, Series(...))
+
+Studies (each a toggle with THREE sane settings): EMA **ribbon** · **Bollinger** bands · **volume** ·
+**MACD** · **RSI** — computed by ta.py on whatever series is showing (price, fees, network use …).
+Interaction: hover = crosshair + a readout of every value at that instant · wheel = zoom in time
+around the cursor · drag = pan · double-click = the whole span. Software-rendering friendly: it
+repaints only on data or input, never on a timer.
+
+Modular: PySide6 + ta.py only. The host may hand in `menu_fn(parent, title, choices, current,
+on_pick)` for its own popover style; the fallback is a plain QMenu. Public data in, drawings out.
+"""
+import time
+from PySide6 import QtWidgets, QtCore, QtGui
+
+import ta
+
+ORANGE, BLUE, GREEN, RED, MUTED, INK, SURFACE, GRID = "#F7931A", "#00BFFF", "#16C784", "#f85149", "#8aa0b4", "#d6e3ef", "#070d14", "#0e2738"
+RIBBON = ("#FFD37A", "#F7931A", "#e0661a", "#b8441f", "#8a2d2d")
+
+STUDIES = {   # name → (label, [(value, choice label, tip)], default value)
+    "ribbon": ("〰 ribbon", [((5, 8, 13, 21, 34), "fast — 5·8·13·21·34", "short EMAs, reacts fast"),
+                           ((8, 13, 21, 34, 55), "standard — 8·13·21·34·55 (default)", "the classic Fibonacci ribbon"),
+                           ((20, 50, 100, 150, 200), "slow — 20·50·100·150·200", "trend structure")], (8, 13, 21, 34, 55)),
+    "bollinger": ("◫ bollinger", [((20, 1.5), "tight — 20 · 1.5σ", "more touches"),
+                                  ((20, 2.0), "standard — 20 · 2σ (default)", "John Bollinger's defaults"),
+                                  ((20, 2.5), "wide — 20 · 2.5σ", "only the extremes")], (20, 2.0)),
+    "volume": ("▮ volume", [("bars", "bars (default)", "24 h rolling volume as bars under the price"),
+                            ("bars+sma", "bars + 20-SMA", "with its 20-period average"),
+                            ("line", "line", "a thin line instead of bars")], "bars"),
+    "macd": ("⫽ MACD", [((8, 17, 9), "fast — 8 · 17 · 9", "short-term"),
+                        ((12, 26, 9), "standard — 12 · 26 · 9 (default)", "Gerald Appel's defaults"),
+                        ((19, 39, 9), "slow — 19 · 39 · 9", "long-term")], (12, 26, 9)),
+    "rsi": ("⟋ RSI", [(7, "7 — fast", "more signals"), (14, "14 (default)", "Wilder's default"), (21, "21 — smooth", "fewer signals")], 14),
+}
+PRICE_CHOOSER = {"kinds": [("prices", "price"), ("ohlc", "candles (OHLC)"), ("total_volumes", "volume"), ("market_caps", "market cap")],
+                 "days": [(1, "24 h"), (7, "7 d"), (14, "14 d"), (30, "30 d"), (90, "90 d"), (180, "180 d"), (365, "1 y"), ("max", "max")],
+                 "vs": ["usd", "eur", "gbp", "jpy", "cad", "aud", "chf", "cny", "inr", "brl", "btc", "sats", "eth", "xau", "xag"]}
+
+
+class Series:
+    """points: [(t, v)] (kind 'line') or [(t, o, h, l, c)] (kind 'candles'); volume: [(t, v)] or None."""
+    def __init__(self, key, label, points, kind="line", volume=None, unit="", fmt=None, lines=None):
+        self.key, self.label, self.points, self.kind, self.volume, self.unit = key, label, list(points or []), kind, list(volume or []), unit
+        self.fmt = fmt or (lambda v: f"{v:,.2f}")
+        self.lines = lines or {}                     # extra named lines on the main pane: name → [(t, v)]
+    def closes(self):
+        return [p[-1] for p in self.points]
+    def times(self):
+        return [p[0] for p in self.points]
+
+
+def _nice(lo, hi, n=5):
+    if hi <= lo: hi = lo + 1.0
+    raw = (hi - lo) / n; mag = 10 ** int(f"{raw:e}".split("e")[1]); step = raw / mag
+    step = (1 if step < 1.5 else 2 if step < 3.5 else 5 if step < 7.5 else 10) * mag
+    start = int(lo / step) * step
+    return [start + i * step for i in range(int((hi - start) / step) + 2)]
+
+
+class DeskCanvas(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(120); self.setMouseTracking(True)
+        self.series = None; self.notice = "no data yet"
+        self.on = {k: False for k in STUDIES}; self.params = {k: v[2] for k, v in STUDIES.items()}
+        self.on["volume"] = True
+        self._x0 = self._x1 = None; self._hover = None; self._drag = None
+        self._cache_key = None; self._st = {}
+    # ── data / view ──
+    def set_series(self, s, notice=""):
+        self.series = s; self.notice = notice; self._x0 = self._x1 = None; self._cache_key = None; self.update()
+    def set_study(self, name, on=None, param=None):
+        if on is not None: self.on[name] = on
+        if param is not None: self.params[name] = param
+        self._cache_key = None; self.update()
+    def _studies(self):
+        s = self.series
+        key = (id(s), len(s.points), tuple(sorted(self.on.items())), tuple(sorted((k, str(v)) for k, v in self.params.items())))
+        if self._cache_key == key: return self._st
+        xs = s.closes(); st = {}
+        if self.on["ribbon"]: st["ribbon"] = ta.ribbon(xs, self.params["ribbon"])
+        if self.on["bollinger"]: st["boll"] = ta.bollinger(xs, *self.params["bollinger"])
+        if self.on["macd"]: st["macd"] = ta.macd(xs, *self.params["macd"])
+        if self.on["rsi"]: st["rsi"] = ta.rsi(xs, self.params["rsi"])
+        if self.on["volume"] and s.volume and self.params["volume"] == "bars+sma": st["vsma"] = ta.sma([v for _, v in s.volume], 20)
+        self._cache_key, self._st = key, st
+        return st
+    def _span(self):
+        ts = self.series.times()
+        if self._x0 is None: return ts[0], ts[-1] if ts[-1] > ts[0] else ts[0] + 1
+        return self._x0, self._x1
+    # ── interaction: wheel = zoom in time around the cursor · drag = pan · dbl-click = reset ──
+    def wheelEvent(self, e):
+        if not self.series or len(self.series.points) < 3: return
+        x0, x1 = self._span(); L, R = self._plot_lr()
+        fx = min(1.0, max(0.0, (e.position().x() - L) / max(1, R - L)))
+        f = 0.8 if e.angleDelta().y() > 0 else 1.25
+        span = (x1 - x0) * f; ts = self.series.times(); full = ts[-1] - ts[0]
+        span = max(min(full, span), (full / max(2, len(ts))) * 8)
+        cx = x0 + (x1 - x0) * fx
+        nx0 = max(ts[0], cx - span * fx); nx1 = min(ts[-1], nx0 + span); nx0 = max(ts[0], nx1 - span)
+        self._x0, self._x1 = nx0, nx1; self.update()
+    def mousePressEvent(self, e):
+        if e.button() == QtCore.Qt.LeftButton: self._drag = (e.position().x(), self._span())
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+    def mouseDoubleClickEvent(self, e):
+        self._x0 = self._x1 = None; self.update()
+    def leaveEvent(self, e):
+        self._hover = None; self.update()
+    def mouseMoveEvent(self, e):
+        if not self.series: return
+        if self._drag is not None:
+            L, R = self._plot_lr(); x0, x1 = self._drag[1]
+            dt = -(e.position().x() - self._drag[0]) / max(1, R - L) * (x1 - x0)
+            ts = self.series.times(); span = x1 - x0
+            nx0 = max(ts[0], min(ts[-1] - span, x0 + dt)); self._x0, self._x1 = nx0, nx0 + span
+        self._hover = e.position().x(); self.update()
+    # ── layout ──
+    def _plot_lr(self):
+        return 8, self.width() - 64
+    def _panes(self):
+        h = self.height() - 18; y = 4; panes = {}
+        subs = [k for k in ("macd", "rsi") if self.on[k]]
+        vol = self.on["volume"] and bool(self.series and self.series.volume)
+        sub_h = int(h * 0.19); vol_h = int(h * 0.14) if vol else 0
+        main_h = h - sub_h * len(subs) - vol_h
+        panes["main"] = (y, main_h); y += main_h
+        if vol: panes["volume"] = (y, vol_h); y += vol_h
+        for k in subs: panes[k] = (y, sub_h); y += sub_h
+        return panes
+    # ── paint ──
+    def paintEvent(self, e):
+        qp = QtGui.QPainter(self); qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        qp.fillRect(self.rect(), QtGui.QColor(SURFACE))
+        qp.setPen(QtGui.QPen(QtGui.QColor("#14405c"), 1)); qp.drawRoundedRect(QtCore.QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 4, 4)
+        s = self.series
+        if not s or len(s.points) < 2:
+            qp.setPen(QtGui.QColor(MUTED)); qp.drawText(self.rect(), QtCore.Qt.AlignCenter, self.notice or "no data yet"); qp.end(); return
+        L, R = self._plot_lr(); x0, x1 = self._span(); st = self._studies()
+        ts = s.times(); i0 = max(0, next((i for i, t in enumerate(ts) if t >= x0), 0) - 1); i1 = min(len(ts), next((i for i, t in enumerate(ts) if t > x1), len(ts)) + 1)
+        xof = lambda t: L + (t - x0) / max(1, x1 - x0) * (R - L)
+        panes = self._panes(); f = qp.font(); f.setPointSize(7); qp.setFont(f)
+        # main pane
+        py, ph = panes["main"]
+        vals = [v for p in s.points[i0:i1] for v in (p[1:] if s.kind == "candles" else (p[1],)) if v is not None]
+        for k in ("ribbon",):
+            if k in st: vals += [v for line in st[k] for v in line[i0:i1] if v is not None]
+        if "boll" in st: vals += [v for line in st["boll"][1:] for v in line[i0:i1] if v is not None]
+        for line in s.lines.values(): vals += [v for t, v in line if x0 <= t <= x1 and v is not None]
+        if not vals: vals = [0.0, 1.0]
+        lo, hi = min(vals), max(vals); pad = (hi - lo) * 0.06 or 1.0; lo -= pad; hi += pad
+        yof = lambda v: py + ph - (v - lo) / (hi - lo) * (ph - 8) - 4
+        qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1))
+        for v in _nice(lo, hi, 5):
+            if lo <= v <= hi:
+                y = yof(v); qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1)); qp.drawLine(QtCore.QPointF(L, y), QtCore.QPointF(R, y))
+                qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QRectF(R + 3, y - 6, 60, 12), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, s.fmt(v))
+        self._time_axis(qp, x0, x1, xof, self.height() - 14)
+        if "boll" in st:
+            mid, up, lo_ = st["boll"]
+            path = QtGui.QPainterPath(); started = False
+            for i in range(i0, i1):
+                if up[i] is None or lo_[i] is None: continue
+                pt = QtCore.QPointF(xof(ts[i]), yof(up[i]))
+                if not started: path.moveTo(pt); started = True
+                else: path.lineTo(pt)
+            for i in range(i1 - 1, i0 - 1, -1):
+                if up[i] is None or lo_[i] is None: continue
+                path.lineTo(QtCore.QPointF(xof(ts[i]), yof(lo_[i])))
+            qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(0, 191, 255, 28)); qp.drawPath(path)
+            for line, w in ((up, 0.8), (lo_, 0.8), (mid, 1.0)):
+                self._line(qp, ts, line, i0, i1, xof, yof, QtGui.QColor(0, 191, 255, 170), w)
+        if "ribbon" in st:
+            for line, col in zip(st["ribbon"], RIBBON):
+                self._line(qp, ts, line, i0, i1, xof, yof, QtGui.QColor(col), 1.0)
+        if s.kind == "candles":
+            n = max(1, i1 - i0); cw = max(1.5, (R - L) / max(1, (x1 - x0) / max(1, (ts[-1] - ts[0]) / max(1, len(ts) - 1))) * 0.6)
+            for t, o, h, l, c in s.points[i0:i1]:
+                x = xof(t); col = QtGui.QColor(GREEN if c >= o else RED)
+                qp.setPen(QtGui.QPen(col, 1)); qp.drawLine(QtCore.QPointF(x, yof(h)), QtCore.QPointF(x, yof(l)))
+                qp.setBrush(col); qp.drawRect(QtCore.QRectF(x - cw / 2, min(yof(o), yof(c)), cw, max(1.0, abs(yof(o) - yof(c)))))
+        else:
+            self._line(qp, ts, s.closes(), i0, i1, xof, yof, QtGui.QColor(ORANGE), 1.6)
+        for name, line in s.lines.items():
+            pts = [(t, v) for t, v in line if v is not None]
+            self._line(qp, [t for t, _ in pts], [v for _, v in pts], 0, len(pts), xof, yof, QtGui.QColor(BLUE), 1.0)
+        # volume pane
+        if "volume" in panes:
+            vy, vh = panes["volume"]; vol = [(t, v) for t, v in s.volume if x0 <= t <= x1]
+            vmax = max((v for _, v in vol), default=1.0) or 1.0
+            self._pane_label(qp, vy, "volume" + (f" · {s.fmt(vol[-1][1])}" if vol else ""))
+            if self.params["volume"] == "line":
+                self._line(qp, [t for t, _ in vol], [v for _, v in vol], 0, len(vol), xof, lambda v: vy + vh - v / vmax * (vh - 12) - 2, QtGui.QColor("#2e6a8f"), 1.0)
+            else:
+                bw = max(1.0, (R - L) / max(1, len(vol)) * 0.7); qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(46, 106, 143, 190))
+                for t, v in vol: qp.drawRect(QtCore.QRectF(xof(t) - bw / 2, vy + vh - v / vmax * (vh - 12) - 2, bw, v / vmax * (vh - 12)))
+                if "vsma" in st:
+                    vt = [t for t, _ in s.volume]; self._line(qp, vt, st["vsma"], 0, len(vt), xof, lambda v: vy + vh - v / vmax * (vh - 12) - 2, QtGui.QColor(BLUE), 1.0)
+        if "macd" in panes and "macd" in st:
+            my, mh = panes["macd"]; line, sig, hist = st["macd"]
+            mv = [abs(v) for arr in (line, sig, hist) for v in arr[i0:i1] if v is not None] or [1.0]
+            m = max(mv) or 1.0; myof = lambda v: my + mh / 2 - v / m * (mh / 2 - 8)
+            self._pane_label(qp, my, f"MACD {'·'.join(map(str, self.params['macd']))}")
+            qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1)); qp.drawLine(QtCore.QPointF(L, myof(0)), QtCore.QPointF(R, myof(0)))
+            bw = max(1.0, (R - L) / max(1, i1 - i0) * 0.6)
+            for i in range(i0, i1):
+                if hist[i] is None: continue
+                qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(22, 199, 132, 150) if hist[i] >= 0 else QtGui.QColor(248, 81, 73, 150))
+                qp.drawRect(QtCore.QRectF(xof(ts[i]) - bw / 2, min(myof(0), myof(hist[i])), bw, abs(myof(hist[i]) - myof(0))))
+            self._line(qp, ts, line, i0, i1, xof, myof, QtGui.QColor(BLUE), 1.2)
+            self._line(qp, ts, sig, i0, i1, xof, myof, QtGui.QColor(ORANGE), 1.0)
+        if "rsi" in panes and "rsi" in st:
+            ry, rh = panes["rsi"]; r = st["rsi"]; ryof = lambda v: ry + rh - v / 100 * (rh - 12) - 2
+            self._pane_label(qp, ry, f"RSI {self.params['rsi']}")
+            for lvl, col in ((70, RED), (50, GRID), (30, GREEN)):
+                qp.setPen(QtGui.QPen(QtGui.QColor(col), 1, QtCore.Qt.DashLine if lvl != 50 else QtCore.Qt.SolidLine)); qp.drawLine(QtCore.QPointF(L, ryof(lvl)), QtCore.QPointF(R, ryof(lvl)))
+            self._line(qp, ts, r, i0, i1, xof, ryof, QtGui.QColor("#9F6BFF"), 1.2)
+        # crosshair + readout
+        if self._hover is not None and L <= self._hover <= R:
+            tx = x0 + (self._hover - L) / max(1, R - L) * (x1 - x0)
+            i = min(range(len(ts)), key=lambda k: abs(ts[k] - tx)); x = xof(ts[i])
+            qp.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 60), 1, QtCore.Qt.DashLine)); qp.drawLine(QtCore.QPointF(x, 4), QtCore.QPointF(x, self.height() - 16))
+            p = s.points[i]
+            rows = [time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(p[0]))]
+            rows.append(("O %s  H %s  L %s  C %s" % tuple(s.fmt(v) for v in p[1:5])) if s.kind == "candles" else f"{s.label}: {s.fmt(p[1])} {s.unit}".strip())
+            if s.volume:
+                j = min(range(len(s.volume)), key=lambda k: abs(s.volume[k][0] - p[0])); rows.append(f"volume {s.fmt(s.volume[j][1])}")
+            for name, line in s.lines.items():
+                near = min(line, key=lambda q: abs(q[0] - p[0]), default=None)
+                if near and near[1] is not None: rows.append(f"{name}: {s.fmt(near[1])} {s.unit}".strip())
+            if "boll" in st and st["boll"][1][i] is not None: rows.append(f"bollinger {s.fmt(st['boll'][2][i])} … {s.fmt(st['boll'][1][i])}")
+            if "ribbon" in st: rows.append("ribbon " + " · ".join(s.fmt(l[i]) for l in st["ribbon"] if l[i] is not None))
+            if "macd" in st and st["macd"][0][i] is not None: rows.append(f"MACD {st['macd'][0][i]:+.2f}  signal {st['macd'][1][i] if st['macd'][1][i] is None else round(st['macd'][1][i], 2)}  hist {st['macd'][2][i] if st['macd'][2][i] is None else round(st['macd'][2][i], 2)}")
+            if "rsi" in st and st["rsi"][i] is not None: rows.append(f"RSI {st['rsi'][i]:.1f}")
+            fm = QtGui.QFontMetricsF(qp.font()); tw = max(fm.horizontalAdvance(r) for r in rows) + 14; th = 6 + 13 * len(rows)
+            bx = x + 10 if x + 10 + tw < R else x - 10 - tw; by = 8
+            qp.setPen(QtGui.QPen(QtGui.QColor(ORANGE), 1)); qp.setBrush(QtGui.QColor(4, 7, 12, 230)); qp.drawRoundedRect(QtCore.QRectF(bx, by, tw, th), 4, 4)
+            for k, r in enumerate(rows):
+                qp.setPen(QtGui.QColor(ORANGE if k == 1 else INK)); qp.drawText(QtCore.QPointF(bx + 7, by + 13 + 13 * k), r)
+        qp.end()
+    def _line(self, qp, ts, ys, i0, i1, xof, yof, col, w):
+        path = QtGui.QPainterPath(); started = False
+        for i in range(i0, min(i1, len(ys))):
+            v = ys[i]
+            if v is None: started = False; continue
+            pt = QtCore.QPointF(xof(ts[i]), yof(v))
+            if not started: path.moveTo(pt); started = True
+            else: path.lineTo(pt)
+        qp.setPen(QtGui.QPen(col, w)); qp.setBrush(QtCore.Qt.NoBrush); qp.drawPath(path)
+    def _pane_label(self, qp, y, text):
+        qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1)); qp.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(self.width() - 8, y))
+        qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QPointF(12, y + 10), text)
+    def _time_axis(self, qp, x0, x1, xof, y):
+        span = max(1, x1 - x0); L, R = self._plot_lr()
+        # the label step follows the PIXELS: the coarsest step that keeps ≥ 64 px between labels
+        for step, fmt in ((3600, "%H:%M"), (3 * 3600, "%H:%M"), (6 * 3600, "%H:%M"), (12 * 3600, "%d %H:%M"), (86400, "%m-%d"),
+                          (2 * 86400, "%m-%d"), (7 * 86400, "%m-%d"), (14 * 86400, "%m-%d"), (30 * 86400, "%Y-%m"), (90 * 86400, "%Y-%m"), (365 * 86400, "%Y")):
+            if (R - L) / (span / step) >= 64: break
+        t = int(x0 / step) * step
+        while t <= x1:
+            if t >= x0:
+                x = xof(t); qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1)); qp.drawLine(QtCore.QPointF(x, y - 4), QtCore.QPointF(x, y))
+                qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QRectF(x - 30, y, 60, 12), QtCore.Qt.AlignHCenter, time.strftime(fmt, time.gmtime(t)))
+            t += step
+
+
+class ChartDesk(QtWidgets.QWidget):
+    """The desk: a strip (pages · the active page's chooser · studies with ⚙) over a stack of pages.
+    Pages are external widgets (add_page) or canvas series (add_series). Settings persist in QSettings."""
+    request = QtCore.Signal(str, dict)       # (series key, chooser params) → host fetches, then set_series()
+    def __init__(self, settings=None, menu_fn=None):
+        super().__init__()
+        self._st = settings; self.menu_fn = menu_fn or self._menu
+        self.canvas = DeskCanvas(); self.stack = QtWidgets.QStackedWidget(); self.stack.addWidget(self.canvas)
+        self.pages, self.series, self.choosers, self._chooser_widgets = {}, {}, {}, {}
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(2)
+        strip = QtWidgets.QHBoxLayout(); strip.setSpacing(4); self.strip = strip
+        self.group = QtWidgets.QButtonGroup(self); self.group.setExclusive(True)
+        self.page_box = QtWidgets.QHBoxLayout(); self.page_box.setSpacing(2); strip.addLayout(self.page_box)
+        self.chooser_box = QtWidgets.QHBoxLayout(); self.chooser_box.setSpacing(3); strip.addLayout(self.chooser_box)
+        strip.addStretch(1)
+        self.study_btns = {}
+        for name, (label, choices, default) in STUDIES.items():
+            b = QtWidgets.QToolButton(); b.setText(label); b.setCheckable(True); b.setObjectName("study")
+            b.setStyleSheet("QToolButton{border:1px solid #14405c;border-radius:4px;padding:1px 5px;color:#8aa0b4;font-size:10px}"
+                            "QToolButton:checked{color:#F7931A;border-color:#F7931A} QToolButton:hover{background:#14202e}")
+            b.setToolTip(f"{label} — click to show/hide · right-click for its three settings")
+            b.toggled.connect(lambda on, n=name: self._study_toggled(n, on))
+            b.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda pos, n=name, b=b: self._study_menu(n, b))
+            strip.addWidget(b); self.study_btns[name] = b
+        v.addLayout(strip); v.addWidget(self.stack, 1)
+        self._restore_studies()
+    # ── pages & series ──
+    def add_page(self, key, label, widget):
+        self.pages[key] = widget; self.stack.addWidget(widget); self._page_button(key, label)
+    def add_series(self, key, label, chooser=None, unit="", fmt=None):
+        self.series[key] = {"label": label, "unit": unit, "fmt": fmt, "data": None}
+        self.choosers[key] = chooser; self._page_button(key, label)
+        if chooser: self._build_chooser(key, chooser)
+    def _page_button(self, key, label):
+        b = QtWidgets.QPushButton(label); b.setCheckable(True); b.setObjectName("secondary")
+        b.setStyleSheet("QPushButton{padding:1px 7px;font-size:10px} QPushButton:checked{color:#F7931A;border-color:#F7931A}")
+        self.group.addButton(b); self.page_box.addWidget(b); b.clicked.connect(lambda _c, k=key: self.show_page(k))
+        b._key = key
+        if self._st and self._st.value("desk/page", "") == key: QtCore.QTimer.singleShot(0, lambda: self.show_page(key))
+        elif self.group.checkedButton() is None: b.setChecked(True); QtCore.QTimer.singleShot(0, lambda: self.show_page(key))
+    def show_page(self, key):
+        for b in self.group.buttons():
+            if b._key == key: b.setChecked(True)
+        for k, w in self._chooser_widgets.items(): w.setVisible(k == key)
+        for n, b in self.study_btns.items(): b.setVisible(key in self.series)
+        if key in self.pages: self.stack.setCurrentWidget(self.pages[key])
+        else:
+            self.stack.setCurrentWidget(self.canvas); self._current = key
+            d = self.series[key]["data"]
+            if d is None: self.canvas.set_series(None, "loading…"); self.request.emit(key, self.params(key))
+            else: self.canvas.set_series(d)
+        if self._st: self._st.setValue("desk/page", key)
+    def set_series(self, key, s, notice=""):
+        if key not in self.series: return
+        self.series[key]["data"] = s
+        if getattr(self, "_current", None) == key and self.stack.currentWidget() is self.canvas: self.canvas.set_series(s, notice)
+    def refresh(self, key=None):
+        key = key or getattr(self, "_current", None)
+        if key in self.series: self.series[key]["data"] = None; self.request.emit(key, self.params(key))
+    # ── choosers (the series' own option space, e.g. the whole CoinGecko free tier) ──
+    def _build_chooser(self, key, ch):
+        w = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(3)
+        boxes = {}
+        for name in ("kinds", "days", "vs"):
+            if name not in ch: continue
+            cb = QtWidgets.QComboBox(); cb.setStyleSheet("font-size:10px"); cb.setMaxVisibleItems(16)
+            for item in ch[name]:
+                val, lab = (item if isinstance(item, tuple) else (item, str(item).upper()))
+                cb.addItem(lab, val)
+            saved = self._st.value(f"desk/{key}/{name}") if self._st else None
+            if saved is not None:
+                j = next((i for i in range(cb.count()) if str(cb.itemData(i)) == str(saved)), -1)
+                if j >= 0: cb.setCurrentIndex(j)
+            cb.currentIndexChanged.connect(lambda _i, k=key: self._chooser_changed(k))
+            cb.setToolTip({"kinds": "what to draw", "days": "span (the free tier's granularity follows: 5-min · hourly · daily)", "vs": "quote currency (every one the free tier supports)"}[name])
+            h.addWidget(cb); boxes[name] = cb
+        r = QtWidgets.QToolButton(); r.setText("↻"); r.setToolTip("fetch again (answers are cached an hour)"); r.clicked.connect(lambda: self.refresh(key)); h.addWidget(r)
+        w._boxes = boxes; w.hide(); self.chooser_box.addWidget(w); self._chooser_widgets[key] = w
+    def params(self, key):
+        w = self._chooser_widgets.get(key)
+        return {n: cb.currentData() for n, cb in w._boxes.items()} if w else {}
+    def extend_chooser(self, key, name, values):
+        """Add options discovered at runtime (e.g. the full supported-currency list)."""
+        w = self._chooser_widgets.get(key)
+        if not w or name not in w._boxes: return
+        cb = w._boxes[name]; have = {str(cb.itemData(i)) for i in range(cb.count())}
+        for v in values:
+            if str(v) not in have: cb.addItem(str(v).upper(), v)
+    def _chooser_changed(self, key):
+        if self._st:
+            for n, v in self.params(key).items(): self._st.setValue(f"desk/{key}/{n}", v)
+        self.refresh(key)
+    # ── studies ──
+    def _study_toggled(self, name, on):
+        self.canvas.set_study(name, on=on)
+        if self._st: self._st.setValue(f"desk/study/{name}", "true" if on else "false")
+    def _study_menu(self, name, btn):
+        label, choices, default = STUDIES[name]
+        self.menu_fn(self, f"⚙ {label} — three settings", [(v, l, t) for v, l, t in choices], self.canvas.params[name],
+                     lambda v: self._study_set(name, v))
+    def _study_set(self, name, v):
+        self.canvas.set_study(name, on=True, param=v); self.study_btns[name].setChecked(True)
+        if self._st: self._st.setValue(f"desk/param/{name}", repr(v))
+    def _restore_studies(self):
+        for name in STUDIES:
+            on = (self._st.value(f"desk/study/{name}", "true" if name == "volume" else "false") == "true") if self._st else (name == "volume")
+            self.study_btns[name].setChecked(on); self.canvas.set_study(name, on=on)
+            if self._st:
+                raw = self._st.value(f"desk/param/{name}")
+                if raw:
+                    try:
+                        import ast; v = ast.literal_eval(raw)
+                        if any(v == c[0] for c in STUDIES[name][1]): self.canvas.set_study(name, param=v)
+                    except Exception: pass
+    @staticmethod
+    def _menu(parent, title, choices, current, on_pick):
+        m = QtWidgets.QMenu(parent); hd = m.addAction(title); hd.setEnabled(False); m.addSeparator()
+        for val, label, tip in choices[:3]:
+            a = m.addAction(label); a.setCheckable(True); a.setChecked(val == current); a.setToolTip(tip)
+            a.triggered.connect(lambda _c, v=val: on_pick(v))
+        m.exec(QtGui.QCursor.pos())
+
+
+if __name__ == "__main__":                 # demo: python3 chartdesk.py  (synthetic random walk)
+    import random, sys
+    app = QtWidgets.QApplication(sys.argv); w = QtWidgets.QMainWindow(); w.setWindowTitle("chartdesk demo"); w.resize(900, 520)
+    desk = ChartDesk(); w.setCentralWidget(desk)
+    desk.add_series("demo", "demo walk", chooser={"days": [(7, "7 d"), (30, "30 d")]})
+    def feed(key, params):
+        n = 24 * int(params.get("days", 30)); t0 = int(time.time()) - n * 3600; v = 100.0; pts = []; vol = []
+        for i in range(n):
+            v *= 1 + random.gauss(0, 0.01); pts.append((t0 + i * 3600, v)); vol.append((t0 + i * 3600, abs(random.gauss(50, 20))))
+        desk.set_series(key, Series(key, "demo", pts, volume=vol))
+    desk.request.connect(feed); w.show(); sys.exit(app.exec())

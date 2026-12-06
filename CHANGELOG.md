@@ -4,6 +4,25 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 **bankon-vault** (`bankon_vault.core.VAULT_VERSION`), **bankon-ord** (`bankon_ord.__version__`),
 **bankonOS installer** (`bankonos/install.sh`).
 
+## 2026-12-06 — bounded logs · host throttle · the Geo Map and price as modules · the chart desk
+
+- **Logs clean up after themselves.** The Console rotates `debug.log` above 1 GB (newest 64 MB kept
+  as `debug.log.1`, live file truncated in place), `GET /api/hygiene`, ✂ trim, 🔥 **shred network
+  activity + log** (Qt I.C.E., GTK ICE, web Logs tab). `printtoconsole=0` stops the `-nodaemon`
+  journald mirror (was 3.5 M lines/day, 4.1 GB); `bankon-core-resources.py journal-cap` caps it.
+- **Processing power.** `bankon-core-resources.py cpu` (intel_powerclamp idle injection, cpufreq cap,
+  live MHz, bitcoind's own share) + `cpu set 60|80|100`; `/api/system` carries `throttle` + `core`;
+  Qt Overview tiles show it and open their **three choices** on click.
+- **Modules:** `geomap.py` (the world node explorer with a host contract) and `pricecard.py`
+  (one shared feed; toolbar 🪙 chip, drag it onto any tab to pin a card). Geo Map: zoom 0.6–8× with
+  level of detail, flat-map zoom + pan, motion-mapping API, 5 s live flow so comets follow actual
+  traffic, 🌐 +globe extracts the world as a resizable ball.
+- **Chart desk** (`chartdesk.py` + `ta.py`): 💾 runway · 🪙 ₿ price (every CoinGecko free-tier
+  option) · ⛽ fees · 🕸 network, with EMA ribbon, Bollinger, volume, MACD, RSI, crosshair readout,
+  wheel zoom, drag pan. Export menu = last 1k / 20k / 200k lines, labelled.
+- **⛓ keep ₿itcoin Core running when ₿ANKON closes** — explicit option (default ON); `bankon stop --core`.
+- **Docs:** quantum posture — continued CP2048-QR compliance stated honestly (docs/security.md).
+
 ## 2026-10-28 — inbound without router admin: 🚇 reverse tunnel as a service · WaaS service onion · I2P
 
 - **🚇 Tunnel page + `extensions/tunnel.py`** (`ice_reach.tunnel_setup/state/selftest/remove`): a

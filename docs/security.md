@@ -43,3 +43,28 @@ locally instead of the CDN imports.)
 ## Exposure notes
 Everything binds to `127.0.0.1`. If you put BANKON behind a reverse proxy, enable
 `BANKON_API_TOKEN`, terminate TLS, and keep the node's RPC bound to localhost.
+
+## Quantum posture — continued compliance (CP2048-QR)
+
+BANKON continues to follow the **quantum-aware examples** published by cypherpunk4096 /
+cypherpunk2048 ([quantum-standard](https://github.com/cypherpunk2048/quantum-standard), CP2048-QR)
+and declares its capability **as it is, not as aspired**:
+
+- **Bitcoin signing is Tier-C (classical).** secp256k1 ECDSA/Schnorr is what Bitcoin verifies; no
+  wallet can change that today. BANKON never pretends otherwise — see
+  [bankon-vault/SECURITY.md](../bankon-vault/SECURITY.md) for the full declaration.
+- **Exposure is minimised the quantum-aware way:** keys are minted client-side and never leave the
+  client; the node holds **watch-only** descriptors; BTC Standard wallets default to hash-protected
+  Native SegWit outputs (the public key is revealed only when an output is spent); every receive
+  uses a fresh address — no address reuse, no long-lived exposed keys.
+- **Symmetric / hash layer is PQC-baseline:** AES-256 + SHA-512 for backups and vault material
+  (Grover halves it to ~128-bit — fine); descriptors and anchors use SHA-256 digests.
+- **Crypto-agility is shipped, not promised:** bankon-vault's hybrid custody binds the vault master
+  to **ML-KEM-768 (FIPS 203)** and its N-of-M approval to **ML-DSA (FIPS 204)**, with an FN-DSA
+  (Falcon) path — so the *authorization* layer is post-quantum while the BTC signature stays classical.
+- **Public-data modules carry nothing to protect:** the price card (`pricecard.py`), the chart desk
+  (`chartdesk.py`) and the Geo Map (`geomap.py`) handle public market and network data only — they
+  are safe to share and to drop into other projects precisely because no key ever enters them.
+
+Each release re-reads this list against CP2048-QR; a claim that stops being true is removed, not
+softened.
