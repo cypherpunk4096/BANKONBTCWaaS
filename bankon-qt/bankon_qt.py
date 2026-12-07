@@ -4934,6 +4934,9 @@ class NetLogTab(QtWidgets.QWidget):
         self.filter.addItems(["all", "connected", "inbound", "refused", "disconnect", "failed", "feeler", "local", "link"])
         self.filter.setToolTip("Filter the table by event type")
         self.filter.currentTextChanged.connect(lambda _: self._render()); top.addWidget(self.filter)
+        self.addr_q = QtWidgets.QLineEdit(); self.addr_q.setPlaceholderText("peer: address or #id"); self.addr_q.setMaximumWidth(220)
+        self.addr_q.setToolTip("Only this peer's events (address substring or #peer-id) — the Geo Map's right-click lands here")
+        self.addr_q.textChanged.connect(lambda _: self._render()); top.addWidget(self.addr_q)
         top.addWidget(QtWidgets.QLabel("fmt"))
         self.fmt = QtWidgets.QComboBox()
         self.fmt.addItems(["human", "scientific", "18-dec exact"])
@@ -5012,9 +5015,16 @@ class NetLogTab(QtWidgets.QWidget):
         if m == "scientific": return sci_int(n, 18)
         if m == "18-dec exact": return dec18(n)
         return f"{n:,}"
+    def show_peer(self, addr, pid=None):
+        """Cross-link target: narrow the table to one peer (address, falling back to its id)."""
+        self.filter.setCurrentText("all"); self.addr_q.setText(addr or (f"#{pid}" if pid is not None else ""))
     def _render(self):
         want = self.filter.currentText()
         rows = [e for e in self._events if want == "all" or e.get("kind") == want]
+        q = self.addr_q.text().strip().lower()
+        if q:
+            rows = [e for e in rows if (q.startswith("#") and str(e.get("peer", "")) == q[1:])
+                    or (not q.startswith("#") and q in str(e.get("addr", "")).lower())]
         self.t.setUpdatesEnabled(False)   # batch: one paint + one column measure per render
         self.t.setRowCount(len(rows))
         DASH = "—"; today = time.strftime("%Y-%m-%d", time.gmtime())
@@ -7411,6 +7421,8 @@ class Main(QtWidgets.QMainWindow):
                 self.geo = GeoMapTab()
                 self.geo.advanced.ice_fn = self.ice.lan.summary_html      # 🔬 Advanced → 🧊 ICE · LAN
                 self.geo.attach_price(self.price)                          # its 🪙 card rides the shared feed
+                self.geo.open_logs_for = self._logs_for_peer               # right-click a peer → its Logs / Net Log
+                self.geo.open_netlog_for = self._netlog_for_peer
             i = self.tabs.indexOf(self.map) + 1
             self.tabs.insertTab(i, self.geo, "🌍 Geo Map")
             self.tabs.setCurrentWidget(self.geo)                  # currentChanged → refresh
@@ -7547,6 +7559,14 @@ class Main(QtWidgets.QMainWindow):
     def _show_peer_on_map(self, addr):
         self.tabs.setCurrentWidget(self.map)
         self.map.select_addr(addr)
+    # ── from a peer on the Geo Map straight into its evidence ──
+    def _logs_for_peer(self, addr, pid=None):
+        """Logs tab: whole-file search for this peer — its address host (ip or onion/i2p name)."""
+        host = (addr or "").rsplit(":", 1)[0].strip("[]") or (f"peer={pid}" if pid is not None else "")
+        self.tabs.setCurrentWidget(self.logs)
+        self.logs.q.setText(host); self.logs.do_search()
+    def _netlog_for_peer(self, addr, pid=None):
+        self.tabs.setCurrentWidget(self.netlog); self.netlog.show_peer(addr, pid); self.netlog.refresh()
     def _fmt_label(self):
         self.fmt_btn.setText(" Σ sci " if DISPLAY["mode"] == "scientific" else " Σ actual ")
         self.fmt_btn.setStyleSheet("QToolButton{color:%s;font-weight:700;%s}" % ("#00BFFF" if DISPLAY["mode"] == "scientific" else "#8aa0b4", CHIP))

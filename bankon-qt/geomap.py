@@ -142,6 +142,12 @@ class GlobeWidget(QtWidgets.QWidget):
         self.setFocusPolicy(QtCore.Qt.StrongFocus)   # keyboard motion (arrows · + − · Home)
         self.grabGesture(QtCore.Qt.PinchGesture)     # motion mapping: pinch = zoom · twist = spin
         self._drag = None; self._vel = 0.0     # hand-drag state + fling inertia (deg/frame)
+        self._press = None; self._moved = False        # press-and-HOLD = inflate (grow into the world)
+        self._inflate = None                           # (px, py) while held, zoom grows toward that point
+        self._deflate = False                          # double-click = deflate back to the whole world
+        self._hold_t = QtCore.QTimer(self); self._hold_t.setSingleShot(True); self._hold_t.setInterval(420)
+        self._hold_t.timeout.connect(self._hold_fire)
+        self.on_peer_menu = None                       # host hook: (kind, peer dict) — "logs" · "netlog" · "centre"
         self._nodes, self._peers, self._arcs, self._my = [], [], [], None
         self._fphase = 0.0                     # packet-flow phase (comets riding the arcs)
         self._hits = []                        # hover targets: (x, y, r, peer dict) per frame
@@ -162,10 +168,17 @@ class GlobeWidget(QtWidgets.QWidget):
         moving = False
         if self._drag is None:                 # auto-spin + inertia only when not hand-dragging
             if self.auto or self._vel:
-                self.spin = (self.spin + 2 * (self.auto + self._vel)) % 360   # ×2: half the frames
+                # the deeper you look in, the slower the world turns under you (°/frame ÷ zoom^0.7)
+                self.spin = (self.spin + 2 * (self.auto + self._vel) / max(1.0, self.zoom ** 0.7)) % 360
                 self._vel *= self.MOTION["fling_decay"]
                 if abs(self._vel) < 0.01: self._vel = 0.0
                 moving = True
+        if self._inflate is not None and self.zoom < self.ZOOM_MAX:        # held: grow INTO the world
+            self.zoom_at(self.MOTION["hold_inflate_step"], *self._inflate); moving = True
+        elif self._deflate:                                                 # double-clicked: breathe out
+            if self.zoom > 1.0:
+                self.zoom = max(1.0, self.zoom / self.MOTION["deflate_step"]); moving = True
+            else: self._deflate = False
         # packet comets only exist when a peer arc carries measured bytes — a still globe with
         # idle peers is NOT repainted (a full textured-sphere paint per frame is the heat)
         if any((p.get("pin", 0.0) > 0 or p.get("pout", 0.0) > 0) for p in self._peers):
@@ -178,7 +191,8 @@ class GlobeWidget(QtWidgets.QWidget):
     #    is the mouse/keyboard mapping and the place a new device's gains go.
     ZOOM_MIN, ZOOM_MAX = 0.6, 8.0
     MOTION = {"drag_spin_deg_per_px": 0.45, "drag_tilt_rad_per_px": 0.005, "wheel_zoom_step": 1.12,
-              "key_spin_deg": 6.0, "key_tilt_deg": 4.0, "key_zoom_step": 1.25, "fling_decay": 0.85}
+              "key_spin_deg": 6.0, "key_tilt_deg": 4.0, "key_zoom_step": 1.25, "fling_decay": 0.85,
+              "hold_inflate_step": 1.06, "deflate_step": 1.18, "hold_ms": 420}
     def motion(self, spin_deg=0.0, tilt_deg=0.0, zoom_factor=1.0, fling=None, hand=True):
         """Apply a view motion: spin (° about the axis), tilt (° of view latitude), zoom (×),
         optional fling velocity (°/frame). `hand` = a human touched it (stops auto-centring)."""
@@ -227,12 +241,10 @@ class GlobeWidget(QtWidgets.QWidget):
             self._centered = True; self._touched = True
         self.motion(zoom_factor=f)
     def mouseDoubleClickEvent(self, e):
-        """Double-click a node: dive to it (centre + 4×). Double-click empty globe: the whole world."""
-        p = e.position()
-        for (hx, hy, hr, pk) in self._hits:
-            if (p.x() - hx) ** 2 + (p.y() - hy) ** 2 <= (hr + 6) ** 2 and "lat" in pk:
-                self.center_on(pk["lat"], pk["lon"]); self.zoom = max(self.zoom, 4.0); self._touched = True; self.update(); return
-        self.reset_view()
+        """Double-click: DEFLATE — the world breathes out to its whole size (animated), the view stays
+        where you were looking. (Press-and-hold inflates toward the point under the hand.)"""
+        self._hold_t.stop(); self._inflate = None; self._press = None
+        self._deflate = True; self.update()
     def keyPressEvent(self, e):
         k, M = e.key(), self.MOTION
         if k == QtCore.Qt.Key_Left: self.motion(spin_deg=-M["key_spin_deg"])
@@ -248,6 +260,29 @@ class GlobeWidget(QtWidgets.QWidget):
         self._centered = True                  # the hand takes over — stop auto-centering
         self._touched = True                   # …and tab re-opens respect the hand's view
         self._drag = e.position(); self._vel = 0.0; self.setCursor(QtCore.Qt.ClosedHandCursor)
+        self._press = e.position(); self._moved = False; self._deflate = False
+        if e.button() == QtCore.Qt.LeftButton: self._hold_t.start(self.MOTION["hold_ms"])   # hold → inflate
+    def contextMenuEvent(self, e):
+        """Right-click a peer: straight into its evidence — the Logs (debug.log lines for this peer)
+        and the Net Log (its connection events) — or centre the world on it."""
+        p = e.pos(); hit = None
+        for (hx, hy, hr, pk) in self._hits:
+            if (p.x() - hx) ** 2 + (p.y() - hy) ** 2 <= (hr + 6) ** 2 and pk.get("addr"): hit = pk; break
+        if hit is None: return
+        m = QtWidgets.QMenu(self)
+        hd = m.addAction(f"{hit.get('addr')}" + (f"  ·  peer #{hit['id']}" if hit.get("id") is not None else "")); hd.setEnabled(False)
+        m.addSeparator()
+        a_logs = m.addAction("📜 Logs — this peer's debug.log lines")
+        a_net = m.addAction("📡 Net Log — this peer's connection events")
+        a_ctr = m.addAction("🎯 centre the world here")
+        pick = m.exec(e.globalPos())
+        if pick is None: return
+        kind = "logs" if pick is a_logs else "netlog" if pick is a_net else "centre"
+        if kind == "centre": self.center_on(hit["lat"], hit["lon"]); self._touched = True
+        elif self.on_peer_menu: self.on_peer_menu(kind, hit)
+    def _hold_fire(self):
+        if self._press is not None and not self._moved:
+            self._inflate = (self._press.x(), self._press.y()); self.setCursor(QtCore.Qt.SizeAllCursor)
     def mouseMoveEvent(self, e):
         if self._drag is None:
             # HOVER: the fixed points answer with their ACTUAL data — ip · location ·
@@ -265,12 +300,22 @@ class GlobeWidget(QtWidgets.QWidget):
             self.setCursor(QtCore.Qt.PointingHandCursor if hit else QtCore.Qt.OpenHandCursor)
             return
         p = e.position(); dx = p.x() - self._drag.x(); dy = p.y() - self._drag.y(); self._drag = p
+        if self._press is not None and (p - self._press).manhattanLength() > QtWidgets.QApplication.startDragDistance():
+            self._moved = True; self._hold_t.stop()
+            if self._inflate is not None: self._inflate = None; self.setCursor(QtCore.Qt.ClosedHandCursor)
         M = self.MOTION                                                    # drag right → globe follows the hand
         self.motion(spin_deg=-dx * M["drag_spin_deg_per_px"] / max(1.0, self.zoom ** 0.5),
                     tilt_deg=math.degrees(dy * M["drag_tilt_rad_per_px"]) / max(1.0, self.zoom ** 0.5),
                     fling=-dx * M["drag_spin_deg_per_px"] / max(1.0, self.zoom ** 0.5))
     def mouseReleaseEvent(self, e):
-        self._drag = None; self.setCursor(QtCore.Qt.OpenHandCursor)
+        self._hold_t.stop(); was_inflating = self._inflate is not None
+        self._inflate = None; self._drag = None; self.setCursor(QtCore.Qt.OpenHandCursor)
+        if self._press is not None and not self._moved and not was_inflating:   # a plain CLICK on a node: centre on it
+            p = e.position()
+            for (hx, hy, hr, pk) in self._hits:
+                if (p.x() - hx) ** 2 + (p.y() - hy) ** 2 <= (hr + 6) ** 2 and "lat" in pk:
+                    self.center_on(pk["lat"], pk["lon"]); self._touched = True; break
+        self._press = None
     def wheelEvent(self, e):
         d = e.angleDelta().y()
         if d: self.zoom_at(self.MOTION["wheel_zoom_step"] if d > 0 else 1 / self.MOTION["wheel_zoom_step"], e.position().x(), e.position().y())
@@ -956,6 +1001,8 @@ class GeoMapTab(QtWidgets.QWidget):
         self._fphase = 0.0
         self._ftimer = anim_timer(self, self._flow_pulse, 160)   # was 80 ms; increment doubled
         self._live_t = anim_timer(self, self._live_tick, 5000)   # live flow: 5 s peer poll while visible
+        self.open_logs_for = None; self.open_netlog_for = None      # host hooks: (addr, peer id) → the Logs / Net Log tabs
+        self.globe.on_peer_menu = self._peer_menu
         self._night_items = []; self._sun_t = anim_timer(self, self._sun_tick, 60000)   # the terminator moves ¼° a minute
         cities_ensure_full()      # complete GeoNames city list loads in the background (lazy, ~1s)
         # DNS-named peers (addnode'd seed hostnames ride getpeerinfo.addr verbatim) resolve
@@ -1133,6 +1180,7 @@ class GeoMapTab(QtWidgets.QWidget):
         hint.setStyleSheet("color:#5a6b7b;font-size:10px"); hint.setAlignment(QtCore.Qt.AlignCenter); lay.addWidget(hint)
         win.resize(640, 680)
         gw.show_utc = self.globe.show_utc; gw.show_sun = self.globe.show_sun; gw.set_cities(self.globe._cities)
+        gw.on_peer_menu = self._peer_menu                      # the extracted world has the same right-click
         gw.show_borders = self.globe.show_borders; gw.show_acc = self.globe.show_acc
         gw.my_tip = self.globe.my_tip
         gw.set_data(list(self.globe._nodes), self.globe._peers, self.globe._my)
@@ -1313,6 +1361,10 @@ class GeoMapTab(QtWidgets.QWidget):
         live = {p.get("addr") for p in peers or []}   # departed peers must not haunt the totals
         self._rates = {a: r for a, r in self._rates.items() if a in live}
         self._prev = {a: s for a, s in self._prev.items() if a in live}
+    def _peer_menu(self, kind, pk):
+        addr, pid = pk.get("addr"), pk.get("id")
+        if kind == "logs" and self.open_logs_for: self.open_logs_for(addr, pid)
+        elif kind == "netlog" and self.open_netlog_for: self.open_netlog_for(addr, pid)
     def _sun_tick(self):
         if anim_on(self.globe): self.globe.update()
         if anim_on(self.view): self._draw_night()
@@ -1727,7 +1779,7 @@ class GeoMapTab(QtWidgets.QWidget):
             # quality + the political-mode label + the FULL hover card (ip · location ·
             # accuracy · speed: ping + live ▼/▲ B/s · traffic · direction)
             _ri, _ro = self._rates.get(p.get("addr"), (0.0, 0.0))
-            gpeers.append({"addr": p.get("addr"), "lat": g["lat"], "lon": g["lon"], "col": col, "r": max(2.2, r * 0.45), "acc": acc,
+            gpeers.append({"addr": p.get("addr"), "id": p.get("id"), "lat": g["lat"], "lon": g["lon"], "col": col, "r": max(2.2, r * 0.45), "acc": acc,
                            "pin": _flow_frac(_ri), "pout": _flow_frac(_ro),
                            "q": link_quality(p),
                            "label": ((p.get("addr") or "")[:28],
