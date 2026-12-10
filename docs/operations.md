@@ -242,3 +242,35 @@ What the logs showed, and what was fixed:
   ~10 automatic + manual peers; the extra headroom is inbound. Peers·load now shows, per setting,
   **cost ×, peers × and efficiency against the long-run average (= 1.00)** and a live last-hour line —
   read 256 off that, not off a guess.
+
+### Why more connections did not accelerate the node (the 21:23 restart's log)
+
+Read from the startup log after the restart at 04:23:54Z (21:23 MST):
+
+- **Blocks were already on disk; connecting them was the bottleneck.** The block file held heights up to
+  979505 while the tip loaded at 979447 — about 55 blocks downloaded but not connected. Each then took
+  **2–3 minutes** to connect (UpdateTip 04:27:21, 04:30:37, 04:32:12, 04:34:34, 04:38:20 …).
+- **The SOLID drive is a spinning USB disk at its random-read ceiling**: measured **97 % busy at 74
+  reads/s**, with bitcoind's validation thread in disk wait. The UTXO database (chainstate, 11 GB) is
+  read at random for every input of every block and of every relayed transaction. More peers relay more
+  transactions → more random reads → *slower*, not faster.
+- **The network threads starved behind it.** From 04:25:20 to 04:34:34 nothing but UpdateTip was logged;
+  then every peer was dropped in the same second with *"socket no message in first 60 seconds"* — the
+  message handler could not answer its own handshakes while validation held the chain lock. RPC
+  (`getnetworkinfo`, `getpeerinfo`) blocked for the same reason.
+- **Stale address book after two days of dead links**: dials to entries last seen 112 h and 32,985 h ago
+  timed out one by one; the DNS seeds wait 300 s by design. This refills by itself once the link holds.
+- **Noise, removed:** the router refuses PCP/NAT-PMP (IPv4 *connection refused*, IPv6 *timeout ×3* per
+  address, every 5 minutes) → `natpmp=0` (inbound comes via Tor, I2P and IPv6 anyway); the 22.x
+  `banlist.dat` Core warns about → renamed `banlist.dat.v22.bak`.
+
+**What was done:** resource dial queued at **level 3 (dbcache 2048, par 3)** for the next restart — more
+of the UTXO set held in RAM means fewer seeks; live, Core's affinity rose to three cores. The node was
+**not** restarted mid-catch-up: a restart throws the warm cache away and re-imports the 76 MB mempool.
+
+**The structural fix is the operator's decision:** the internal SSD has 66 GB free and the chainstate
+is 11 GB. Moving `chainstate/` alone to the SSD (symlinked from SOLID) would remove the seek ceiling
+— but the standing rule is that `.bitcoin` lives entirely on SOLID (see the 2026-11-28 disk-full crash
+loop for why). Until then, the honest answer to "256 peers?" on this hardware is that inbound peers cost
+disk seeks this node does not have to spare; the BTC.oracle's **optimal in : out** reading shows the
+reciprocity point from live numbers.

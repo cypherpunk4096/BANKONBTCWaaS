@@ -3813,7 +3813,10 @@ class OracleTab(QtWidgets.QWidget):
             "avg block time — all-time (from genesis)", "avg block time — recent (~2016 blk)",
             "protocol target", "basis used", "recommended poll",
             "avg peer ping", "network ↓ / ↑ rate", "network total ↓ / ↑",
+            "network speed — tip vs headers", "connections in / out", "per peer ↓ / ↑ — by direction",
+            "block data — by direction", "efficiency — in vs out", "optimal in : out",
             "genesis", "time since last update"])
+        self._pprev = {}; self._ptime = None; self._tip_hist = []        # per-peer byte deltas · tip progress
         self.f = self.diag.f                                               # statistical area (same fill API)
         mid = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         mid.addWidget(self.mesh); mid.addWidget(self.diag)
@@ -3912,6 +3915,8 @@ class OracleTab(QtWidgets.QWidget):
         spawn_fn(synctip, self._fill_sync)
         spawn_fn(lambda: fetch_json(f"/api/recentblocks?n={self.SERIES_N}").get("blocks", []), self._fill_blocks)
         spawn_fn(lambda: fetch_json("/api/nethealth"), self._fill_net)
+        spawn("getpeerinfo", self._fill_conn, timeout=20)                   # in/out efficiency · optimal ratio
+        spawn("getblockchaininfo", self._fill_speed, timeout=20)            # tip vs headers · connect rate
         spawn_fn(self._gather_xcheck, self._fill_xcheck)           # anti-clockblock sweep
         self.science.refresh()                                     # Q3: re-measure the running block
     # ---- anti-clockblock: multi-source · multi-node · history cross-verification ----
@@ -4199,6 +4204,75 @@ class OracleTab(QtWidgets.QWidget):
             f"↓ {fmt_rate(ri)}   ·   ↑ {fmt_rate(ro)}" if ri is not None else "measuring…")
         self.f["network total ↓ / ↑"].setText(
             f"↓ {fmt_bytes(d.get('totalRecv'))}   ·   ↑ {fmt_bytes(d.get('totalSent'))}")
+    # ── network speed + connection efficiency (BTC.oracle) ──────────────────────────────────────
+    BLOCK_MSGS = ("block", "cmpctblock", "blocktxn", "headers")          # the bytes that move OUR chain forward
+    def _fill_speed(self, c, stale):
+        if not c: return
+        b, h = c.get("blocks"), c.get("headers")
+        now = time.time()
+        if b is not None:
+            self._tip_hist = [(t, x) for t, x in self._tip_hist if now - t < 3600] + [(now, b)]
+        t0, b0 = self._tip_hist[0]
+        rate = (b - b0) / ((now - t0) / 60.0) if now - t0 > 120 else None        # blocks per minute, last hour
+        lag = (h - b) if (h is not None and b is not None) else None
+        txt = (f"{'in step' if lag == 0 else f'{lag} block' + ('s' if lag != 1 else '') + ' behind'}"
+               + (f"  ·  connecting {rate * 10:.1f} blocks per 10 min (network makes 1)" if rate is not None else "")
+               + ("  (cached)" if stale else ""))
+        lab = self.f["network speed — tip vs headers"]; lab.setText(txt)
+        lab.setStyleSheet("color:%s;font-family:monospace;border:0" % ("#16C784" if lag == 0 else "#F7931A" if (lag or 0) < 6 else "#f85149"))
+        lab.setToolTip("headers − blocks from getblockchaininfo: blocks the network has announced that this node has not "
+                       "connected yet. The connect rate is measured from this node's own tip over the last hour. When "
+                       "blocks are already downloaded but connect slowly, the limit is validation (disk / CPU), not peers.")
+    def _fill_conn(self, peers, stale):
+        if not peers: return
+        now = time.monotonic(); dt = (now - self._ptime) if self._ptime else None
+        dirs = {"in": dict(n=0, rin=0.0, rout=0.0, blk=0, tot=0, ping=[], hours=0.0),
+                "out": dict(n=0, rin=0.0, rout=0.0, blk=0, tot=0, ping=[], hours=0.0)}
+        prev, cur = self._pprev, {}
+        wall = time.time()
+        for p in peers:
+            d = dirs["in" if p.get("inbound") else "out"]; d["n"] += 1
+            br, bs = p.get("bytesrecv", 0), p.get("bytessent", 0); cur[p.get("id")] = (br, bs)
+            if dt and p.get("id") in prev:
+                d["rin"] += max(0, br - prev[p["id"]][0]) / dt; d["rout"] += max(0, bs - prev[p["id"]][1]) / dt
+            per = p.get("bytesrecv_per_msg") or {}
+            d["blk"] += sum(per.get(m, 0) for m in self.BLOCK_MSGS); d["tot"] += br + bs
+            d["hours"] += max(1 / 60.0, (wall - (p.get("conntime") or wall)) / 3600.0)
+            if p.get("pingtime"): d["ping"].append(p["pingtime"] * 1000)
+        self._pprev, self._ptime = cur, now
+        med = lambda xs: sorted(xs)[len(xs) // 2] if xs else None
+        i, o = dirs["in"], dirs["out"]
+        self.f["connections in / out"].setText(f"{i['n']} in · {o['n']} out   (ratio {i['n'] / o['n']:.2f} : 1)" if o["n"] else f"{i['n']} in · 0 out")
+        if dt:
+            pp = lambda d, k: (d[k] / d["n"]) if d["n"] else 0
+            self.f["per peer ↓ / ↑ — by direction"].setText(
+                f"out ↓ {fmt_rate(pp(o, 'rin'))} ↑ {fmt_rate(pp(o, 'rout'))}  ·  in ↓ {fmt_rate(pp(i, 'rin'))} ↑ {fmt_rate(pp(i, 'rout'))}"
+                + f"   ·  ping out {med(o['ping']) or 0:.0f} ms · in {med(i['ping']) or 0:.0f} ms")
+        else:
+            self.f["per peer ↓ / ↑ — by direction"].setText("measuring… (two samples needed)")
+        bph = lambda d: (d["blk"] / d["hours"]) if d["hours"] else 0                  # block bytes per peer-hour
+        self.f["block data — by direction"].setText(
+            f"out {fmt_bytes(int(bph(o)))} per peer-hour · in {fmt_bytes(int(bph(i)))} per peer-hour   (block · cmpctblock · blocktxn · headers received)")
+        share = lambda d: (d["blk"] / d["tot"]) if d["tot"] else 0                     # useful share of all bytes moved
+        eo, ei = share(o), share(i)
+        self.f["efficiency — in vs out"].setText(
+            f"out {eo * 100:.1f}% of bytes move the chain · in {ei * 100:.1f}%"
+            + (f"   ·  an outbound peer is {bph(o) / bph(i):.1f}× an inbound for your chain" if bph(i) > 0 else "   ·  inbound peers send no block data (they take, you give)"))
+        # OPTIMAL in:out, from the evidence: outbound is fixed by Core (≈ 8 full-relay + 2 block-relay + manual);
+        # the inbound count that GIVES BACK WHAT YOU TAKE = your outbound ↓ rate ÷ one inbound peer's ↑ rate.
+        lab = self.f["optimal in : out"]
+        if dt and o["n"] and i["n"] and i["rout"] > 0:
+            per_in_up = i["rout"] / i["n"]; target_in = max(1, round(o["rin"] / per_in_up)) if per_in_up else None
+            lab.setText(f"≈ {target_in} in : {o['n']} out  ({target_in / o['n']:.2f} : 1) — the inbound count that uploads what your "
+                        f"outbound peers download ({fmt_rate(o['rin'])} ÷ {fmt_rate(per_in_up)} per inbound) · now {i['n']}")
+        elif dt and o["n"] and not i["n"]:
+            lab.setText(f"no inbound peers — you take {fmt_rate(o['rin'])} and give nothing back; reachability (Tor / I2P / IPv6) brings inbound")
+        else:
+            lab.setText("measuring…")
+        lab.setToolTip("Outbound peers are the ones that feed YOUR node; Core fixes them at about 10 (8 full-relay + 2 "
+                       "block-relay) plus manual peers, whatever maxconnections says. maxconnections only adds INBOUND. "
+                       "The ratio shown is reciprocity: enough inbound to upload as much as your outbound peers download. "
+                       "More inbound than that serves the network at your upload's (and, on a spinning disk, your validation's) cost.")
     def _clock(self):
         if not self.isVisible(): return
         now = _now()

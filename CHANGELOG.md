@@ -22,6 +22,11 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
   wheel zoom, drag pan. Export menu = last 1k / 20k / 200k lines, labelled.
 - **⛓ keep ₿itcoin Core running when ₿ANKON closes** — explicit option (default ON); `bankon stop --core`.
 - **Docs:** quantum posture — continued CP2048-QR compliance stated honestly (docs/security.md).
+- **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
+  bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
+  help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **₿TC.oracle — network speed & connection efficiency:** tip vs headers + connect rate, in/out split, per-peer
+  rates and ping by direction, block data by direction, efficiency, optimal in : out (reciprocity).
 - **Geo Map, third iteration:** press-and-hold inflates into the world, double-click deflates (animated),
   click centres on a node, auto-spin slows with zoom; right-click a peer → its Logs (whole-file search for
   the host) or its Net Log events (new peer filter on the Net Log tab).
