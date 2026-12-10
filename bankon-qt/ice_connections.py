@@ -474,8 +474,13 @@ class ConnectionsDialog(QtWidgets.QDialog):
         self.ld_avg = _mono(QtWidgets.QLabel("")); wr.addWidget(self.ld_avg, 1)
         b = QtWidgets.QPushButton("↻"); b.clicked.connect(self._load_refresh); wr.addWidget(b); v.addLayout(wr)
         self.ld_chart = NetUseChart(); v.addWidget(self.ld_chart, 2)
-        self.ld_tbl = self._table(["maxconnections", "samples (min)", "avg ▼ in", "avg ▲ out", "avg peers (in / out)", "per peer", "functional ≥ 8"])
-        self.ld_tbl.setMaximumHeight(150); v.addWidget(self.ld_tbl, 1)
+        self.ld_tbl = self._table(["maxconnections", "samples (min)", "avg ▼ in", "avg ▲ out", "avg peers (in / out)", "per peer",
+                                   "cost × avg", "peers × avg", "efficiency", "functional ≥ 8"])
+        self.ld_tbl.setToolTip("Efficiency from the AVERAGE: the long-run average over every sample = 1.00.\n"
+                               "cost × = this setting's bandwidth ÷ the average · peers × = its peers ÷ the average ·\n"
+                               "efficiency = peers × ÷ cost × — above 1.00 it buys more peers per byte than the average.")
+        self.ld_live = QtWidgets.QLabel("—"); self.ld_live.setWordWrap(True); self.ld_live.setStyleSheet(f"color:{ORANGE};font-weight:600")
+        self.ld_tbl.setMaximumHeight(150); v.addWidget(self.ld_tbl, 1); v.addWidget(self.ld_live)
         self.ld_verdict = QtWidgets.QLabel("—"); self.ld_verdict.setWordWrap(True); self.ld_verdict.setStyleSheet(f"color:{BLUE};font-weight:700"); v.addWidget(self.ld_verdict)
         return w
     def _core(self, *args):
@@ -517,9 +522,17 @@ class ConnectionsDialog(QtWidgets.QDialog):
             self.ld_chart.feed(NU.series(rows), marks[1:] if marks else [], lambda b: fr(int(b)) if b else "0")
             self._fill(self.ld_tbl, [[b["maxConn"], b["samples"], fr_(b["avgIn"]), fr_(b["avgOut"]),
                                      (f"{b['avgPeers']:.0f} ({b['avgPeersIn']:.0f} / {b['avgPeersOut']:.0f})" if b["avgPeers"] is not None else "—"),
-                                     fr_(b["perPeer"]), "✓" if b["functional"] else ("✗" if b["avgPeers"] is not None else "?")] for b in sm["buckets"]],
+                                     fr_(b["perPeer"]),
+                                     f"{b['cost_x']:.2f}" if b.get("cost_x") else "—", f"{b['peers_x']:.2f}" if b.get("peers_x") else "—",
+                                     f"{b['efficiency']:.2f}" if b.get("efficiency") else "—",
+                                     "✓" if b["functional"] else ("✗" if b["avgPeers"] is not None else "?")] for b in sm["buckets"]],
                        [OK if b["functional"] else DIM for b in sm["buckets"]])
             self.ld_verdict.setText("🕸 " + NU.verdict(sm, now))
+            rv = NU.recent_vs_average(rows, 60)
+            self.ld_live.setText(("⏱ last hour at maxconnections %s: %s peers · %s total — %s× the average cost for %s× the average peers · efficiency %s (average = 1.00)"
+                                  % (rv["maxConn"], f"{rv['peers']:.0f}" if rv["peers"] else "—", fr_(rv["totalBps"]),
+                                     f"{rv['cost_x']:.2f}" if rv["cost_x"] else "—", f"{rv['peers_x']:.2f}" if rv["peers_x"] else "—",
+                                     f"{rv['efficiency']:.2f}" if rv["efficiency"] else "—")) if rv else "⏱ no recent samples")
         self._bg(work, done)
     def _load_set(self, spec):
         args = ("peers", "default") if spec is None else ("peers", "set", spec)

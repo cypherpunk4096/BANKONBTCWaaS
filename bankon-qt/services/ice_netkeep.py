@@ -560,7 +560,7 @@ class Watchdog:
                 self._sample_ts = now; ev.append(self._sample_event(st))
             self.fails = 0; self.attempt = 0; self.was_up = True; return ev
         self.fails += 1
-        held = bool(st.get("nm_state", "") or "").startswith("connected") and bool(st.get("ip"))
+        held = str(st.get("nm_state") or "").startswith("connected") and bool(st.get("ip"))   # was bool(...).startswith → crashed on every drop (33,039 restarts)
         need = self.grace_held if held else self.grace      # NM still holds the link → wait longer, don't re-dial a live link
         if self.was_up is not False and self.fails >= need:
             self.was_up = False; self.drops += 1; self.last_drop = now; self.attempt = 0; self.next_at = now

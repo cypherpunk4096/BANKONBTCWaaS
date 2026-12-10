@@ -56,7 +56,16 @@ def load(hours=24):
     from services import history_service as H
     since = time.time() - hours * 3600
     rows = []
-    for r in H.read_recent(n=hours * 60 + 600):        # one sample a minute
+    def _net_records():                               # EVERY segment, net samples only — event floods (dial
+        for path in H._files():                       # failures, restart spam) must never crowd the samples out
+            try:
+                with open(path) as fh:
+                    for line in fh:
+                        if '"kind":"net"' not in line: continue
+                        try: yield json.loads(line)
+                        except ValueError: pass
+            except OSError: pass
+    for r in _net_records():
         if r.get("kind") != "net" or r.get("inBps") is None: continue
         t = _parse_ts(r.get("ts", ""))
         if t is None or t < since: continue
@@ -85,6 +94,15 @@ def summarize(rows):
         res["buckets"].append(dict(maxConn=k, samples=len(rs), avgIn=ai, avgOut=ao, avgPeers=ap,
                                    avgPeersIn=_avg([r["peersIn"] for r in rs]), avgPeersOut=_avg([r["peersOut"] for r in rs]),
                                    perPeer=((ai + ao) / ap) if ap else None, functional=(ap is not None and ap >= MIN_FUNCTIONAL_PEERS)))
+    # EFFICIENCY FROM THE AVERAGE: the long-run average over every sample is the baseline (1.00).
+    # cost× = this setting's total B/s ÷ the average total · peers× = its peers ÷ the average peers ·
+    # efficiency = peers× ÷ cost× — above 1.00 the setting buys MORE peers per byte than the average.
+    avg_total = (res["avgIn"] or 0) + (res["avgOut"] or 0)
+    for b in res["buckets"]:
+        tot = (b["avgIn"] or 0) + (b["avgOut"] or 0)
+        b["cost_x"] = (tot / avg_total) if avg_total else None
+        b["peers_x"] = (b["avgPeers"] / res["avgPeers"]) if (b["avgPeers"] and res["avgPeers"]) else None
+        b["efficiency"] = (b["peers_x"] / b["cost_x"]) if (b["peers_x"] and b["cost_x"]) else None
     res["buckets"].sort(key=lambda b: (b["maxConn"] if isinstance(b["maxConn"], int) else 10**6))
     ok = [b for b in res["buckets"] if b["functional"] and b["samples"] >= MIN_SAMPLES and isinstance(b["maxConn"], int)]
     if ok:
@@ -125,3 +143,18 @@ def verdict(summary, now=None):
         return f"only maxconnections {o['maxConn']} measured ({o['samples']} min) — try another profile to compare"
     same = " (the current setting)" if o["maxConn"] == n else f" — current is {n}"
     return f"optimal so far: maxconnections {o['maxConn']}{same}: lowest bandwidth ({o['samples']} min) that still held ≥ {MIN_FUNCTIONAL_PEERS} peers (avg {o['avgPeers']:.0f}) across {o['tried']} settings"
+
+
+def recent_vs_average(rows, minutes=60):
+    """The live line: the last `minutes` of samples against the long-run average (the baseline)."""
+    if not rows: return None
+    cut = rows[-1]["t"] - minutes * 60
+    rec = [r for r in rows if r["t"] >= cut]
+    if not rec: return None
+    tot = lambda rs: (_avg([r["inBps"] for r in rs]) or 0) + (_avg([r["outBps"] for r in rs]) or 0)
+    pe = lambda rs: _avg([(r["peersIn"] or 0) + (r["peersOut"] or 0) for r in rs if r["peersIn"] is not None])
+    base_t, base_p, rec_t, rec_p = tot(rows), pe(rows), tot(rec), pe(rec)
+    cx = (rec_t / base_t) if base_t else None; px = (rec_p / base_p) if (rec_p and base_p) else None
+    return dict(minutes=minutes, samples=len(rec), maxConn=rec[-1]["maxConn"], totalBps=rec_t, peers=rec_p,
+                baseTotalBps=base_t, basePeers=base_p, cost_x=cx, peers_x=px,
+                efficiency=(px / cx) if (px and cx) else None)
