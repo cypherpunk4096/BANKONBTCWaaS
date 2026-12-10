@@ -237,6 +237,7 @@ Tab-by-tab, the current shipped behaviour:
   0.0000066, free space moving while Core writes) — and the SOLID disk **94–100 % busy** while synced.
 - **₿ precision converter** (☰ menu → Tools): BTC · mBTC · µBTC/bits · sat · msat · USD (live 🪙 price), exact
   `Decimal` (never float), any number of decimals up to **18**, and the **last digit** as a setting — **round half up**
-  (default, …5 rounds up) · **as is** (the exact number, every digit) · **truncate**. Flags amounts that are not a whole
+  (default, …5 rounds up) · **as is** (enforces **18 digits of accuracy**: every result carries exactly 18 decimals,
+  the digits as they are, never rounded — anything past the 18th is cut and flagged) · **truncate**. Flags amounts that are not a whole
   number of satoshis (below on-chain resolution). `services/precision.convert()` is the API; `python3 -m services.precision`
   self-tests it. The shared 18-dp core (`dec18`, `pct18`) now rounds **half up** at the 18th decimal too.

@@ -98,7 +98,7 @@ UNIT_DP = {"BTC": 8, "mBTC": 5, "µBTC": 2, "bits": 2, "sat": 0, "msat": 0}     
 
 ROUNDING = {   # the three-choice rule: how the LAST digit is decided
     "half-up": ("round half up — …5 rounds up (default)", ROUND_HALF_UP),
-    "as-is":   ("as is — the exact number, every digit, no rounding", None),
+    "as-is":   ("as is — always 18 decimals, the digits as they are, never rounded", None),
     "down":    ("truncate — drop digits past the last place", ROUND_DOWN),
 }
 
@@ -118,16 +118,17 @@ def convert(amount, from_unit="BTC", to_unit="sat", dp=None, fiat_per_btc=None, 
         if fiat_per_btc is None: raise ValueError("fiat conversion needs fiat_per_btc")
         exact = sats / UNITS["BTC"] * Decimal(str(fiat_per_btc)); places = 2 if dp is None else int(dp)
     places = max(0, min(18, places))
-    if rounding == "as-is":                                            # the number AS IS: exact, normalised, no rounding
-        value = exact.normalize() if exact != exact.to_integral_value() else exact.quantize(Decimal(1))
-        txt = format(value, "f"); places = len(txt.partition(".")[2])
+    if rounding == "as-is":                                            # AS IS = 18 digits of accuracy, enforced: every
+        places = 18                                                    # result carries exactly 18 decimals; digits are
+        value = exact.quantize(_Q18, rounding=ROUND_DOWN)              # kept as they are (never rounded up); anything
+                                                                       # past the 18th is cut and flagged (beyond_18)
     else:
         q = Decimal(1).scaleb(-places)
         value = exact.quantize(q, rounding=ROUNDING.get(rounding, ROUNDING["half-up"])[1] or ROUND_HALF_UP)
     ip, _, fp = format(value, "f").partition(".")
     text = _group(ip.lstrip("-") or "0") + (("." + fp) if places else "")
     if value < 0: text = "-" + text
-    return dict(value=value, text=text, unit=to_unit, exact=exact, sats=sats, dp=places, rounding=rounding,
+    return dict(value=value, text=text, unit=to_unit, exact=exact, sats=sats, dp=places, rounding=rounding, beyond_18=exact != exact.quantize(_Q18, rounding=ROUND_DOWN),
                 sub_sat=sats != sats.to_integral_value(), rounded=value != exact)
 
 
@@ -142,7 +143,9 @@ if __name__ == "__main__":                    # self-test: python3 -m services.p
     assert convert("0.5", "BTC", "USD", fiat_per_btc="43564.005")["text"] == "21,782.00"   # 21,782.0025 → .00
     assert convert("0.5", "BTC", "USD", fiat_per_btc="43564.01")["text"] == "21,782.01"    # 21,782.005 → .01 (half up)
     assert dec18(1, 3) == "0.333333333333333333" and dec18(2, 3) == "0.666666666666666667"   # 19th digit 6 → up
-    assert convert("0.000000015", "BTC", "sat", rounding="as-is")["text"] == "1.5"          # as is: no rounding
+    assert convert("0.000000015", "BTC", "sat", rounding="as-is")["text"] == "1.500000000000000000"   # as is: 18 dp, no rounding
     assert convert("0.000000015", "BTC", "sat", rounding="down")["text"] == "1"             # truncate
-    assert convert("1", "sat", "BTC", rounding="as-is")["text"] == "0.00000001"
+    assert convert("1", "sat", "BTC", rounding="as-is")["text"] == "0.000000010000000000"
+    r = convert("1", "BTC", "USD", fiat_per_btc="1", rounding="as-is"); assert r["text"] == "1.000000000000000000" and not r["beyond_18"]
+    r = convert("1", "sat", "USD", fiat_per_btc="0.000000000000000003", rounding="as-is"); assert r["beyond_18"]   # 3e-26 → cut, flagged
     print("precision ok")

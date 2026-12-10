@@ -7745,7 +7745,7 @@ class Main(QtWidgets.QMainWindow):
                 out.setText(f"{r['text']} {r['unit']}")
                 det.setText(f"exact: {format(r['exact'], 'f')}\n= {format(r['sats'], 'f')} sat"
                             + ("  ·  ⚠ not a whole number of satoshis — below on-chain resolution" if r["sub_sat"] else "")
-                            + ("\nas is — the exact number, no rounding" if r["rounding"] == "as-is" else
+                            + (("\nas is — 18 decimals, digits as they are, never rounded" + ("  ·  ⚠ digits beyond the 18th were cut" if r.get("beyond_18") else "")) if r["rounding"] == "as-is" else
                                f"\n{'rounded half up' if r['rounding'] == 'half-up' else 'truncated'} at {r['dp']} dp" if r["rounded"] else f"\nexact at {r['dp']} dp — nothing to round")
                             + (f"\nat 🪙 {px:,.2f} USD/BTC (CoinGecko spot)" if px else ""))
             except Exception as e:
