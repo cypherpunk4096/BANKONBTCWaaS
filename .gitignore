@@ -48,6 +48,7 @@ bankon-console/.monhistory
 bankon-console/.peerhistory
 bankon-console/.peermap
 bankon-console/.peermap.1
+bankon-console/node-book.json
 bankon-console/.hygiene.json
 
 # bankon-vault policy runtime state

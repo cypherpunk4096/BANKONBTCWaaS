@@ -1098,8 +1098,10 @@ async function _fastprefTick() {
     _saveFast(fast);
     // 2) top up from the best saved fast nodes we're not connected to
     const connected = new Set(peers.map(p => p.addr));
-    const topUp = Object.values(fast).sort((a, b) => b.score - a.score).filter(x => !connected.has(x.addr)).slice(0, 4);
-    for (const t of topUp) { _cliDirect(['addnode', t.addr, 'add']); acts.toppedUp++; }
+    // top-ups prefer the NODE BOOK's fastest response (best observed ping + first-block wins), then the fast index
+    const fromBook = bookPreferred().filter(x => !connected.has(x.addr)).map(x => ({ addr: x.addr }));
+    const topUp = fromBook.concat(Object.values(fast).sort((a, b) => b.score - a.score).filter(x => !connected.has(x.addr))).slice(0, 4);
+    for (const t of topUp) { _cliDirect(['addnode', t.addr, 'onetry']); acts.toppedUp++; }
     // 3) EXPLORE FROM ALL: sample fresh candidates from the whole addrman and dial them one-try to
     //    measure — a rolling probe of the network so new fast peers keep entering the index.
     if (FASTPREF.explore) {
@@ -1759,6 +1761,66 @@ setInterval(warmCheap, Number(process.env.BANKON_WARM_MS) || 25000); warmCheap()
 setInterval(warmChain, 30000); warmChain();
 if (HAMMER) { setInterval(burstBlocks, 60000); burstBlocks(); }   // continuous burst only if opted in
 
+// ---- 📒 NODE BOOK — every node this node has connected to, ranked by response; the preferred list is the fastest N ----
+// Filled from the minute sample (no extra RPC). Store capacity default 4096 (BOOK.store); when full, the slowest STALE
+// entries are evicted first. The preferred list = the fastest `preferred` dialable nodes, where preferred follows
+// maxconnections unless set (BOOK.preferred) — so it grows and shrinks with the preferred number of nodes. Speed = best
+// observed ping (minping), with first-block announcements as a tiebreak. Only OUTBOUND-seen addresses are dialable:
+// an inbound peer's port is its ephemeral source port, not a listening port.
+const BOOK_FILE = join(__dir, 'node-book.json');
+let BOOK = (() => { try { return JSON.parse(readFileSync(BOOK_FILE, 'utf8')); } catch { return { store: 4096, preferred: null, nodes: {} }; } })();
+BOOK.store = BOOK.store || 4096; BOOK.nodes = BOOK.nodes || {};
+for (const k of Object.keys(BOOK.nodes)) if (!/^\[?[0-9a-f:.]+\]?:\d+$/i.test(k) && !/\.(onion|i2p):\d+$/.test(k)) delete BOOK.nodes[k];
+const _bookSave = () => { try { writeFileSync(BOOK_FILE, JSON.stringify(BOOK)); } catch {} };
+const _preferredN = () => BOOK.preferred || _maxConn() || 125;
+let _hostIP = {}, _hostIPt = 0;                                       // seed hostname → the IP it actually reached
+async function _refreshHostIP() {
+  if (Date.now() - _hostIPt < 10 * 60 * 1000) return; _hostIPt = Date.now();
+  try { const { out } = await _cliDirect(['getaddednodeinfo']); const m = {};
+        for (const a of JSON.parse(out)) { const c = (a.addresses || []).find(x => x.connected); if (c) m[a.addednode] = c.address; }
+        _hostIP = m; } catch {}
+}
+const _isIP = a => /^\[?[0-9a-f:.]+\]?:\d+$/i.test(a) || /\.(onion|i2p):\d+$/.test(a);
+function _bookUpdate(peers, now) {
+  _refreshHostIP();
+  for (const p of peers) {
+    let k = p.addr; if (!k) continue;
+    if (!_isIP(k)) { const ip = _hostIP[k.replace(/:\d+$/, '')] || _hostIP[k]; if (!ip) continue; k = ip; }   // a hostname is not a node
+    const e = BOOK.nodes[k] || (BOOK.nodes[k] = { addr: k, net: p.network, first: now, seen: 0, minMs: null, pingSum: 0, pingN: 0, wins: 0, rx: 0, out: false });
+    e.last = now; e.seen++; e.net = p.network; e.dir = p.inbound ? 'in' : 'out'; e.type = p.connection_type; e.v = (p.subver || '').replace(/\//g, '');
+    if (!p.inbound) e.out = true;                                     // seen as a dialable listening address
+    if (p.addr !== k) e.via = p.addr;                                 // reached through a seed hostname
+    const mp = p.minping != null ? p.minping * 1000 : null, pg = p.pingtime != null ? p.pingtime * 1000 : null;
+    if (mp != null) e.minMs = e.minMs == null ? Math.round(mp) : Math.min(e.minMs, Math.round(mp));
+    if (pg != null) { e.pingSum += pg; e.pingN++; }
+    e.rx = Math.max(e.rx || 0, p.bytesrecv || 0);
+  }
+  const all = Object.values(BOOK.nodes);
+  if (all.length > BOOK.store) {                                     // evict: stale first, then slowest
+    const victims = all.sort((a, b) => ((a.last || 0) - (b.last || 0)) || ((b.minMs ?? 9e9) - (a.minMs ?? 9e9))).slice(0, all.length - BOOK.store);
+    for (const v of victims) delete BOOK.nodes[v.addr];
+  }
+}
+const _bookRank = (e) => (e.minMs ?? 99999) - Math.min(500, (e.wins || 0) * 25);   // lower = faster; each first-block win = −25 ms
+function bookPreferred(n = _preferredN()) {
+  return Object.values(BOOK.nodes).filter(e => e.out && e.minMs != null).sort((a, b) => _bookRank(a) - _bookRank(b)).slice(0, n);
+}
+app.get('/api/node/book', (req, res) => {
+  const view = req.query.view === 'recent' ? 'recent' : 'fastest', n = Math.max(1, Math.min(BOOK.store, Number(req.query.n) || _preferredN()));
+  const all = Object.values(BOOK.nodes);
+  const rows = view === 'recent' ? all.sort((a, b) => (b.last || 0) - (a.last || 0)).slice(0, n) : bookPreferred(n);
+  res.json({ ok: true, view, n: rows.length, store: BOOK.store, stored: all.length, preferred: _preferredN(), preferredFollows: BOOK.preferred ? 'set' : 'maxconnections',
+             dialable: all.filter(e => e.out).length,
+             nodes: rows.map(e => ({ addr: e.addr, net: e.net, dir: e.dir, type: e.type, minMs: e.minMs, avgMs: e.pingN ? Math.round(e.pingSum / e.pingN) : null,
+                                     wins: e.wins || 0, seen: e.seen, first: e.first, last: e.last, rx: e.rx, v: e.v, via: e.via || null, dialable: !!e.out })) });
+});
+app.post('/api/node/book', (req, res) => {
+  if (!NODE_CONTROL) return res.status(403).json({ ok: false, error: 'node control disabled' });
+  if (req.body?.store != null) BOOK.store = Math.max(256, Math.min(65536, Number(req.body.store) || 4096));
+  if (req.body?.preferred !== undefined) BOOK.preferred = req.body.preferred === null ? null : Math.max(8, Math.min(BOOK.store, Number(req.body.preferred)));
+  _bookSave(); res.json({ ok: true, store: BOOK.store, preferred: _preferredN(), preferredFollows: BOOK.preferred ? 'set' : 'maxconnections' });
+});
+
 // ---- 🏁 PEER EFFICIENCY — in/out ratio + efficiency sampled every minute, kept 48 h ------------
 // Same law as the Qt BTC.oracle: per-direction byte RATES from getpeerinfo deltas, the share of bytes
 // that move the chain (bytesrecv_per_msg block · cmpctblock · blocktxn · headers), and the reciprocity
@@ -1789,6 +1851,7 @@ async function _peerSample() {
     if (p.pingtime) x.ping.push(p.pingtime * 1000);
   }
   _pPrev = { t: now, b: cur };
+  try { _bookUpdate(peers, Math.floor(now)); if (Math.floor(now / 60) % 5 === 0) _bookSave(); } catch {}   // 📒 the node book
   if (!dt) return;
   const med = a => a.length ? a.sort((x, y) => x - y)[Math.floor(a.length / 2)] : null;
   const perInUp = d.in.n ? d.in.rout / d.in.n : 0;
@@ -1851,6 +1914,7 @@ app.post('/api/hygiene/shred-on-exit', (req, res) => {
 let _exiting = false;
 function _onExit(sig) {
   if (_exiting) return; _exiting = true;
+  try { _bookSave(); } catch {}
   const h = _hyg();
   if (h.shredOnExit) {
     for (const f of NET_DETAIL_FILES()) {
@@ -1866,6 +1930,18 @@ process.on('SIGTERM', () => _onExit('SIGTERM')); process.on('SIGINT', () => _onE
 // Read from the bounded log tail (never the whole file): "Saw new header hash=H height=N peer=P" is Core's
 // own record of the first announcement of a header; "received block H peer=P" the full block; UpdateTip
 // the moment it was connected (with cumulative tx → transactions in that block).
+async function _bookWins() {                                         // credit first-announcers in the book
+  try {
+    const text = await logTailText(8 << 20); const seen = BOOK._winsSeen || (BOOK._winsSeen = []);
+    let addr = {}; try { const r = await rpcCached('full', 'getpeerinfo'); for (const p of (r?.value || [])) addr[p.id] = p.addr; } catch {}
+    for (const m of text.matchAll(/Saw new (?:cmpctblock )?header hash=([0-9a-f]{64}) height=\d+ peer=(\d+)/g)) {
+      if (seen.includes(m[1])) continue; seen.push(m[1]); if (seen.length > 200) seen.shift();
+      let a = addr[+m[2]]; if (a && !_isIP(a)) a = _hostIP[a.replace(/:\d+$/, '')] || _hostIP[a];
+      if (a && BOOK.nodes[a]) BOOK.nodes[a].wins = (BOOK.nodes[a].wins || 0) + 1;
+    }
+  } catch {}
+}
+setInterval(_bookWins, 60 * 1000);
 app.get('/api/blockrace', async (req, res) => {
   const n = Math.max(1, Math.min(144, Number(req.query.n) || 24));
   const text = await logTailText(LOG_TAIL_CAP);

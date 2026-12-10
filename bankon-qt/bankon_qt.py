@@ -7812,8 +7812,46 @@ class Main(QtWidgets.QMainWindow):
                  ("🌐 Web console (:8090)", lambda: webbrowser.open(CONSOLE_URL), CONSOLE_URL),
                  ("💼 WaaS — create wallet", lambda: webbrowser.open(WAAS_URL), WAAS_URL),
                  ("🪙 ₿ price on / off", lambda: self.price.set_enabled(not self.price.enabled), "CoinGecko, public data"),
-                 ("₿ precision converter", self._open_converter, "BTC · mBTC · bits · sat · msat · fiat — exact, up to 18 dp, round half up")]
+                 ("₿ precision converter", self._open_converter, "BTC · mBTC · bits · sat · msat · fiat — exact, up to 18 dp, round half up"),
+                 ("📒 Node book — fastest & recent nodes", self._open_book, "every node this node has connected to, ranked by response (store 4096)")]
         return [("📊 Main events · diagnostics", row("main")), ("🧪 Advanced", row("adv")), ("🧰 Tools", tools)]
+    def _open_book(self):
+        """📒 the Console's node book: the preferred (fastest) list sized to the preferred node count, or the most recent."""
+        d = QtWidgets.QDialog(self); d.setWindowTitle("📒 Node book"); d.resize(980, 620); v = QtWidgets.QVBoxLayout(d)
+        top = QtWidgets.QHBoxLayout(); v.addLayout(top)
+        view = QtWidgets.QComboBox(); view.addItem("⚡ fastest — the preferred list", "fastest"); view.addItem("🕘 most recently connected", "recent")
+        n = QtWidgets.QSpinBox(); n.setRange(8, 4096); n.setValue(256); n.setPrefix("show "); n.setSuffix(" nodes")
+        pref = QtWidgets.QSpinBox(); pref.setRange(0, 65536); pref.setSpecialValueText("follow maxconnections"); pref.setPrefix("preferred ")
+        store = QtWidgets.QSpinBox(); store.setRange(256, 65536); store.setValue(4096); store.setPrefix("store ")
+        apply_b = QtWidgets.QPushButton("apply"); apply_b.setStyleSheet(DEPTH_BTN)
+        info = QtWidgets.QLabel("—"); info.setStyleSheet("color:#8aa0b4")
+        for w in (view, n, pref, store, apply_b): top.addWidget(w)
+        top.addStretch(1); v.addWidget(info)
+        t = QtWidgets.QTableWidget(0, 9); t.setHorizontalHeaderLabels(["address", "net", "dir", "best ms", "avg ms", "first-block wins", "seen (min)", "last seen", "via"])
+        t.verticalHeader().setVisible(False); t.setSortingEnabled(True); t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        t.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch); v.addWidget(t, 1)
+        def fill(r):
+            if not r or not r.get("ok"): info.setText("✗ the Console did not answer"); return
+            info.setText(f"{r['n']} shown · {r['stored']:,} stored of {r['store']:,} · preferred {r['preferred']} ({r['preferredFollows']}) · "
+                         f"{r['dialable']:,} dialable · ranked by best ping, each first-block win counts −25 ms")
+            pref.blockSignals(True); pref.setValue(0 if r["preferredFollows"] == "maxconnections" else r["preferred"]); pref.blockSignals(False)
+            store.blockSignals(True); store.setValue(r["store"]); store.blockSignals(False)
+            t.setSortingEnabled(False); t.setRowCount(len(r["nodes"]))
+            for i, x in enumerate(r["nodes"]):
+                ago = fmt_secs(time.time() - x["last"]) + " ago" if x.get("last") else "—"
+                for c, val in enumerate([x["addr"], x["net"], x["dir"], x.get("minMs"), x.get("avgMs"), x.get("wins"), x.get("seen"), ago, x.get("via") or ""]):
+                    it = _NumItem(str(val)) if isinstance(val, (int, float)) else QtWidgets.QTableWidgetItem("" if val is None else str(val))
+                    if isinstance(val, (int, float)): it.setData(QtCore.Qt.UserRole + 1, val)
+                    if c == 3 and isinstance(val, (int, float)): it.setForeground(QtGui.QColor("#16C784" if val <= 100 else "#F7931A" if val <= 300 else "#f85149"))
+                    t.setItem(i, c, it)
+            t.setSortingEnabled(True)
+        def load(*_):
+            spawn_fn(lambda: fetch_json(f"/api/node/book?view={view.currentData()}&n={n.value()}", timeout=15), fill, lambda e: info.setText(f"✗ {e}"))
+        def apply(*_):
+            body = {"store": store.value(), "preferred": None if pref.value() == 0 else pref.value()}
+            spawn_fn(lambda: post_json("/api/node/book", body), lambda _r: load(), lambda e: info.setText(f"✗ {e}"))
+        view.currentIndexChanged.connect(load); n.editingFinished.connect(load); apply_b.clicked.connect(apply)
+        load(); d.show()
     def _open_converter(self):
         """₿ precision converter: exact Decimal between every Bitcoin unit (and fiat at the live 🪙 price), any number of
         decimals up to 18, rounding ONCE, half up; flags amounts that are not whole satoshis."""

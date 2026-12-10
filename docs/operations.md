@@ -314,3 +314,12 @@ reciprocity point from live numbers.
 - **Shred on exit (option, OFF by default).** Hygiene accordion → *🔥 shred the network-detail logs on exit*, or
   `POST /api/hygiene/shred-on-exit {on:true, passes:3}`: `.peermap*`, `.peerhistory` and `node-census.json` are
   destroyed with coreutils `shred -u -z -n 3` (Debian's own tool) only when the Console stops.
+
+## 📒 The node book — fastest and most recent nodes (2026-12-10)
+
+The Console records every node this node connects to (`node-book.json`, git-ignored): best and average ping, minutes
+seen, first-block announcements, bytes received, how it was reached. **Capacity 4096** by default; full → the stalest,
+then slowest, are evicted. The **preferred list** is the fastest N dialable nodes, N = `maxconnections` (256 now) unless
+set — so it follows the preferred node count up and down. Seed-hostname peers are stored under the IP they actually
+reached. The fast-preference updater (*/api/node/fastpref*, OFF by default — its rotation drops a peer each cycle)
+tops up from this list first. Qt: ☰ → Tools → **📒 Node book** (fastest / recent, show N, preferred, store).
