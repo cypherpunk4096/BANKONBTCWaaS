@@ -120,6 +120,21 @@ a headless systemd user unit:
 CLI (no Qt): `python3 bankon-qt/services/ice_netkeep.py [--status | --verify | --drops 24 |
 --gate plan|down|up | --install --every 5 | --remove | --watch]`.
 
+### B2b. Wi-Fi handlers — survey · steer · roam · confirmed quality (2026-12-10)
+netkeep now treats Wi-Fi as a first-class link, so connectivity is reported as it IS:
+- **Survey** — `ice_netkeep.py --survey`: every access point carrying the SSID with signal, band and channel, and the
+  per-band best. Mesh and dual-band routers publish one name on several radios; here "Range" is 2.4 GHz (ch 6, signal
+  47) and 5 GHz (ch 44, signal 34), and the logged disconnects match roaming onto the weaker 5 GHz radio.
+- **Steer** — `ice_netkeep.py --steer [auto | "2.4 GHz" | "5 GHz" | off]`: locks the profile to one band
+  (NetworkManager `802-11-wireless.band`), so it still roams between access points on that band but never onto the
+  weaker one. `auto` only acts when one band is ≥ 8 signal points stronger. Applied 2026-12-10: "Auto Range" → 2.4 GHz
+  (with powersave off). Reversible: `--steer off`.
+- **Roam events** — every change of access point is logged with from/to BSSID, band and signal.
+- **Confirmed quality** — *degraded* / *quality-ok* now need two consecutive samples to agree; one lost ping out of
+  three no longer flips the state every five seconds. Each edge carries the BSSID and band.
+- **Survives drops** — the watchdog no longer crashes on the link-DOWN path (fixed 2026-12-09), so its reconnect
+  ladder (profile → device → radio) actually runs when the link falls.
+
 ### B3. reach — inbound reachability, every path as an option · 🔌 Connections
 Outbound connections carry the chain; **inbound** makes the node a participant others can dial.
 `services/ice_reach.py` probes every path honestly and the 🔌 **Connections** dialog

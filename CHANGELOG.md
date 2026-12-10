@@ -25,6 +25,8 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **I.C.E. Wi-Fi handlers:** survey (per-AP, per-band), steer (band lock, reversible), roam events, confirmed
+  degraded/ok edges (two samples); "Auto Range" locked to the stronger 2.4 GHz radio.
 - **☰ single-point accordion menu** (GNOME-style, search + one-open sections, Ctrl+K): `navmenu.py` in the Qt app,
   `shared/navmenu.js` on the Console and the WaaS. **₿TC.oracle** shows the block race and the per-setting comparison.
   Loopback rate limit raised 10× (a second local client was getting 429s).

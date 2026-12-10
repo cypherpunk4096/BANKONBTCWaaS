@@ -200,7 +200,8 @@ def link_state():
                         chan = body.rsplit(":", 1)[1]; body = body.rsplit(":", 1)[0]
                         sig = body.rsplit(":", 1)[1]; body = body.rsplit(":", 1)[0]
                         ssid, bssid = body.split(":", 1)
-                        st.update(ssid=ssid, bssid=bssid.replace("\\:", ":"), signal=int(sig), chan=chan)
+                        st.update(ssid=ssid, bssid=bssid.replace("\\:", ":"), signal=int(sig), chan=chan,
+                                  band="2.4 GHz" if chan.isdigit() and int(chan) <= 14 else "5 GHz" if chan.isdigit() else None)
                     except (ValueError, IndexError):
                         pass
                     break
@@ -222,6 +223,57 @@ def link_state():
     else:
         st["state"] = "up" if st["ip"] else "down"
     return st
+
+
+# ───────────────────────── WI-FI HANDLERS: survey · steer (I.C.E.) ─────────────────────────
+def _band(freq):
+    try: f = int(str(freq).split()[0])
+    except (ValueError, IndexError): return None
+    return "2.4 GHz" if f < 3000 else "5 GHz" if f < 5925 else "6 GHz"
+
+
+def wifi_survey(ssid=None, rescan=False):
+    """Every access point carrying `ssid` (default: the connected one) with signal, band and channel, and
+    the per-band best — the evidence for steering. Mesh / dual-band routers publish one SSID on several
+    BSSIDs; the laptop roams between them, and roaming onto a weaker radio is a disconnect."""
+    st = link_state(); ssid = ssid or st.get("ssid"); iface = st.get("iface")
+    out = dict(ssid=ssid, connected_bssid=st.get("bssid"), aps=[], bands={}, recommend=None)
+    if not _nm() or not iface: return out
+    r = _run(["nmcli", "-t", "-f", "SSID,BSSID,CHAN,FREQ,SIGNAL", "device", "wifi", "list", "ifname", iface,
+              "--rescan", "yes" if rescan else "no"], timeout=20)
+    for ln in (r.stdout.splitlines() if r else []):
+        parts = ln.replace("\\:", "\x00").split(":")
+        if len(parts) < 5: continue
+        name, bssid, chan, freq, sig = parts[0], parts[1].replace("\x00", ":"), parts[2], parts[3], parts[4]
+        if ssid and name != ssid: continue
+        try: sig = int(sig)
+        except ValueError: continue
+        out["aps"].append(dict(bssid=bssid, chan=chan, band=_band(freq), signal=sig, connected=bssid.lower() == (st.get("bssid") or "").lower()))
+    for ap in out["aps"]:
+        b = out["bands"].setdefault(ap["band"], dict(best_signal=-1, aps=0)); b["aps"] += 1
+        b["best_signal"] = max(b["best_signal"], ap["signal"])
+    if len(out["bands"]) > 1:                                   # steer only when one band is clearly stronger
+        ranked = sorted(out["bands"].items(), key=lambda kv: -kv[1]["best_signal"])
+        (b1, v1), (b2, v2) = ranked[0], ranked[1]
+        if v1["best_signal"] - v2["best_signal"] >= 8:
+            out["recommend"] = dict(band=b1, why=f"{b1} best signal {v1['best_signal']} vs {b2} {v2['best_signal']} — roaming onto {b2} is the weaker radio")
+    return out
+
+
+def wifi_steer(conn=None, band="auto"):
+    """Lock the profile to one band (NetworkManager 802-11-wireless.band: bg = 2.4 GHz, a = 5 GHz) so it can
+    still roam between access points ON that band, but never onto the weaker one. band='auto' uses the survey;
+    band='off' removes the lock. Reversible, per profile, unprivileged for the active user via polkit."""
+    st = link_state(); conn = conn or st.get("conn")
+    if not conn: return False, "no active Wi-Fi profile"
+    if band == "auto":
+        rec = wifi_survey().get("recommend")
+        if not rec: return False, "no band is clearly stronger here (needs ≥ 8 points of signal between bands) — nothing to steer"
+        band = rec["band"]
+    val = {"2.4 GHz": "bg", "5 GHz": "a", "off": ""}.get(band, band)
+    r = _run(["nmcli", "con", "modify", conn, "802-11-wireless.band", val], timeout=15)
+    if not r or r.returncode != 0: return False, f"nmcli refused: {(r.stderr if r else '')[:120]}"
+    return True, (f"{conn}: band lock removed" if not val else f"{conn}: locked to {band} — applies at the next (re)connect; 'off' removes it")
 
 
 # ───────────────────────── KEEP: reconnect + persistent-link fixes ─────────────────────────
@@ -474,6 +526,7 @@ class Watchdog:
     event a minute carries them into the .history."""
     SAMPLE_EVERY = 60.0
     def __init__(self, auto=True, grace=2, base=5.0, cap=60.0, allow_driver=False, grace_held=6):
+        self._deg_run = 0; self._bssid = None
         self.auto = auto; self.grace = grace; self.base = base; self.cap = cap; self.allow_driver = allow_driver
         self.grace_held = grace_held          # probes to tolerate while NetworkManager still says 'connected'
         self.degraded = False
@@ -546,10 +599,17 @@ class Watchdog:
             if self.was_up is not True:
                 self.up_since = now; self.sess = None; self._cnt_prev = None   # a new session starts here
             self._measure(st, now)
-            if st.get("degraded") != self.degraded:          # quality edge: evidence, never an action
-                self.degraded = bool(st.get("degraded")); pg = st.get("ping") or {}
+            # quality edge: evidence, never an action — and CONFIRMED: two consecutive samples must agree, so one
+            # lost ping (3 sent) no longer reports a degraded link and a 'quality-ok' five seconds later
+            cand = bool(st.get("degraded"))
+            self._deg_run = (self._deg_run + 1) if cand != self.degraded else 0
+            if self._deg_run >= 2:
+                self.degraded = cand; self._deg_run = 0; pg = st.get("ping") or {}
                 ev.append({"event": "degraded" if self.degraded else "quality-ok", "loss_pct": pg.get("loss_pct"),
-                           "avg_ms": pg.get("avg_ms"), "signal": st.get("signal")})
+                           "avg_ms": pg.get("avg_ms"), "signal": st.get("signal"), "bssid": st.get("bssid"), "band": st.get("band")})
+            if st.get("bssid") and self._bssid and st["bssid"] != self._bssid:     # roam: which radio, which band
+                ev.append({"event": "roam", "from": self._bssid, "to": st["bssid"], "band": st.get("band"), "signal": st.get("signal")})
+            if st.get("bssid"): self._bssid = st["bssid"]
             if self.was_up is False:
                 ev.append({"event": "restored", "ssid": st["ssid"], "ip": st["ip"], "gw": st["gw"],
                            "after_s": round(now - (self.last_drop or now)), "attempts": self.attempt})
@@ -738,8 +798,14 @@ def main(argv=None):
     ap.add_argument("--status", action="store_true"); ap.add_argument("--verify", action="store_true")
     ap.add_argument("--drops", type=int, metavar="HOURS")
     ap.add_argument("--gate", choices=["down", "up", "plan"])
+    ap.add_argument("--survey", action="store_true", help="every access point on the SSID, per band (evidence for --steer)")
+    ap.add_argument("--steer", nargs="?", const="auto", help="lock the profile to a band: auto | 2.4 GHz | 5 GHz | off")
     ap.add_argument("--install", action="store_true"); ap.add_argument("--remove", action="store_true")
     a = ap.parse_args(argv)
+    if a.survey:
+        print(json.dumps(wifi_survey(rescan=True), indent=1)); return 0
+    if a.steer:
+        ok, msg = wifi_steer(band=a.steer); print(msg); return 0 if ok else 1
     if a.status or not any((a.watch, a.verify, a.drops, a.gate, a.install, a.remove)):
         st = link_state(); print(json.dumps(st, indent=1)); print("service:", service_state()); return 0
     if a.verify:
