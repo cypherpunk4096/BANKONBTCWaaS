@@ -132,6 +132,12 @@ netkeep now treats Wi-Fi as a first-class link, so connectivity is reported as i
 - **Roam events** — every change of access point is logged with from/to BSSID, band and signal.
 - **Confirmed quality** — *degraded* / *quality-ok* now need two consecutive samples to agree; one lost ping out of
   three no longer flips the state every five seconds. Each edge carries the BSSID and band.
+- **IPv6 privacy-address rotation** — found 2026-12-10: three IPv6 peers dropped within a minute (*socket send error … Network
+  is unreachable*) while both default routes stayed up. The kernel had retired the temporary IPv6 address the connections
+  went out from (RFC 4941, `use_tempaddr=2`); every socket bound to it dies. Fix: `ipv6.ip6-privacy 1` on the profile —
+  temporary addresses still exist, but outbound traffic uses the stable address (applied to "Auto Range"; takes effect at
+  the next reconnect). No privacy is lost: Core already advertises its stable IPv6 addresses, and Tor / I2P carry the
+  private paths. Revert: `nmcli con modify "Auto Range" ipv6.ip6-privacy -1`.
 - **Survives drops** — the watchdog no longer crashes on the link-DOWN path (fixed 2026-12-09), so its reconnect
   ladder (profile → device → radio) actually runs when the link falls.
 
