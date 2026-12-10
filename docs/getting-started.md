@@ -42,3 +42,9 @@ Open http://127.0.0.1:8088, click **Use BTC Standard defaults**, then **Generate
 ```bash
 ~/bankon-tools/systemd/install-units.sh    # user systemd units; see operations.md
 ```
+
+### Qt app — Python requirements
+`bankon-qt/requirements.txt`: **PySide6** is required; **numpy · Pillow · maxminddb · pyzmq · psutil · mpmath** are
+recommended (each degrades honestly when missing: vector globe, no GeoIP, polling instead of ZMQ push, no psutil
+cross-check, standard-precision geodesy). `./bankon.sh` installs them (apt first on Debian/Ubuntu, `pip --user` for
+the rest) and `./bankon-qt.sh` installs any still missing on first run.

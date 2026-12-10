@@ -220,3 +220,23 @@ Tab-by-tab, the current shipped behaviour:
 ---
 
 *See also: [Console server reference](server.md) · [QT roadmap](roadmap.md) · [the four design guides](qt/) · [Console](console.md) · [Architecture](architecture.md) · [NAV](NAV.md).*
+
+
+## 11. Measurement accuracy (2026-12-10)
+
+- **Rate units — three choices, up to tera.** Click the ⇅ chip in the toolbar: **binary** KiB/s · MiB/s · GiB/s · TiB/s
+  (default — the kernel and RPC count in 2^10), **decimal** kB/s · MB/s · GB/s · TB/s (how disks and ISPs label), or
+  **bits** kb/s · Mb/s · Gb/s · Tb/s (how links are sold). Sizes follow the byte choice (TiB / TB). One switch, every
+  surface — the Geo Map, I.C.E. pages and chart desk receive the same formatters. Σ scientific still shows the exact integer.
+- **Disk monitoring — accuracy audit** (`services/hd_audit.py`, Overview → datadir card → **🔎 Audit**, or
+  `python3 -m services.hd_audit`): every disk number the UI shows checked against an independent reading on the same
+  instant — device size, free and used space (UI's `df` vs `os.statvfs` vs psutil), chainstate / indexes / wallets
+  (the UI's cached `du` vs a fresh one), and **Core's `size_on_disk` vs the blk + rev files on disk** — each with its
+  tolerance, its reason, and a **relative error to 18 decimals (round half up)**; plus live I/O from the kernel's
+  counters (reads/s, writes/s, MB/s, busy %). First run 2026-12-10: **7 of 7 within tolerance** (largest relative error
+  0.0000066, free space moving while Core writes) — and the SOLID disk **94–100 % busy** while synced.
+- **₿ precision converter** (☰ menu → Tools): BTC · mBTC · µBTC/bits · sat · msat · USD (live 🪙 price), exact
+  `Decimal` (never float), any number of decimals up to **18**, and the **last digit** as a setting — **round half up**
+  (default, …5 rounds up) · **as is** (the exact number, every digit) · **truncate**. Flags amounts that are not a whole
+  number of satoshis (below on-chain resolution). `services/precision.convert()` is the API; `python3 -m services.precision`
+  self-tests it. The shared 18-dp core (`dec18`, `pct18`) now rounds **half up** at the 18th decimal too.

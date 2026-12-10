@@ -25,6 +25,11 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **Measurement accuracy:** rate units up to tera in three choices (binary · decimal · bits); disk-monitoring accuracy
+  audit (statvfs · psutil · df · du · size_on_disk vs blk/rev · kernel I/O, relative error to 18 dp); ₿ precision
+  converter (exact Decimal, up to 18 dp, last digit: half up · as is · truncate); 18-dp core rounds half up.
+- **Promoted peers persist:** favourites keeper re-adds them after a Core restart; peers 42 and 106 promoted by IP.
+- **Install:** `bankon-qt/requirements.txt` declares the six optional modules the app already used; both installers install them.
 - **I.C.E. Wi-Fi handlers:** survey (per-AP, per-band), steer (band lock, reversible), roam events, confirmed
   degraded/ok edges (two samples); "Auto Range" locked to the stronger 2.4 GHz radio.
 - **☰ single-point accordion menu** (GNOME-style, search + one-open sections, Ctrl+K): `navmenu.py` in the Qt app,

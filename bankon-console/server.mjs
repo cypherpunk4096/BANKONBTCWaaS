@@ -1002,6 +1002,15 @@ app.post('/api/node/promote', async (req, res) => {
   _saveFav(fav);
   res.json({ ok: true, addr, promoted: on, count: Object.keys(fav).length });
 });
+// FAVOURITES KEEPER — `addnode add` over RPC lasts only until Core restarts; promoted peers must survive that.
+// Every 5 min (and 2 min after start) any favourite missing from getaddednodeinfo is added again.
+async function _keepFavourites() {
+  const fav = Object.keys(_loadFav()); if (!fav.length) return;
+  let added = [];
+  try { const { out } = await _cliDirect(['getaddednodeinfo']); added = JSON.parse(out).map(x => x.addednode); } catch { return; }
+  for (const a of fav) if (!added.includes(a)) { await _cliDirect(['addnode', a, 'add']); console.log(`[favourites] re-added ${a} after a Core restart`); }
+}
+setInterval(() => _keepFavourites().catch(() => {}), 5 * 60 * 1000); setTimeout(() => _keepFavourites().catch(() => {}), 120000);
 app.post('/api/node/boot', async (req, res) => {
   if (!NODE_CONTROL) return res.status(403).json({ ok: false, error: 'node control disabled' });
   const addr = String(req.body?.addr || '').trim();

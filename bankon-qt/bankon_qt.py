@@ -850,6 +850,10 @@ class OverviewTab(QtWidgets.QWidget):
         self.fspath.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse); hh.addWidget(self.fspath, 1)
         self.fsopen = QtWidgets.QPushButton("Open folder"); self.fsopen.setObjectName("secondary")
         self.fsopen.setToolTip("Open the datadir in the file manager"); self.fsopen.clicked.connect(self._open_datadir); hh.addWidget(self.fsopen)
+        self.fsaudit = QtWidgets.QPushButton("🔎 Audit"); self.fsaudit.setObjectName("secondary")
+        self.fsaudit.setToolTip("Accuracy audit of every disk number shown here — checked against statvfs, psutil, df,\n"
+                                "a fresh du, Core's size_on_disk vs the blk/rev files, and the kernel's live I/O counters")
+        self.fsaudit.clicked.connect(self._run_hd_audit); hh.addWidget(self.fsaudit)
         fl.addLayout(hh)
         self.fsbar = QtWidgets.QProgressBar(); self.fsbar.setMaximum(1000); self.fsbar.setFormat("disk …"); fl.addWidget(self.fsbar)
         self.fscomp = QtWidgets.QLabel("measuring…"); self.fscomp.setStyleSheet("color:#c9d4e0;font-family:monospace;font-size:11px;border:0")
@@ -1168,6 +1172,26 @@ class OverviewTab(QtWidgets.QWidget):
         except Exception: r, ok = {}, False
         self.window().statusBar().showMessage((f"✓ {what} applied" if ok else f"✗ {what}: {(r.get('error') if isinstance(r, dict) else out)[:120]}"), 10000)
         self.window().poll_sys()
+    def _run_hd_audit(self):
+        self.fsaudit.setEnabled(False); self.fsaudit.setText("🔎 auditing…")
+        def done(r):
+            self.fsaudit.setEnabled(True); self.fsaudit.setText("🔎 Audit")
+            rows = []
+            for c in r["checks"]:
+                mark = "✓" if c["ok"] else "✗" if c["ok"] is False else "?"
+                d = c["delta"]; rows.append(f"{mark}  {c['name']}\n     ours {self._gib(c['ours'])} · independent {self._gib(c['independent'])}"
+                                            f" · Δ {('—' if d is None else ('+' if d >= 0 else '−') + self._gib(abs(d)))}"
+                                            f"\n     relative error {c.get('rel_err18') or '—'} (18 dp, half up)   ({c['note']})")
+            io = r.get("io") or {}
+            if io: rows.append(f"\nlive I/O on {io['disk']} ({'spinning disk' if io['rotational'] else 'solid-state'}): {io['reads_s']} reads/s · "
+                               f"{io['writes_s']} writes/s · read {fmt_rate(io['read_Bps'])} · write {fmt_rate(io['write_Bps'])} · busy {io['busy_pct']} %")
+            m = QtWidgets.QMessageBox(self); m.setWindowTitle("🔎 Disk monitoring — accuracy audit")
+            m.setText(f"{r['verdict']}\n{r['datadir']} on /dev/{r['partition']} · {r['at']}"); m.setDetailedText("\n".join(rows))
+            m.setInformativeText("\n".join(rows[:5]) + ("\n…" if len(rows) > 5 else "")); m.show()
+        def fail(e):
+            self.fsaudit.setEnabled(True); self.fsaudit.setText("🔎 Audit"); self.window().statusBar().showMessage(f"✗ audit: {e}", 10000)
+        from services.hd_audit import audit
+        spawn_fn(audit, done, fail)
     @staticmethod
     def _gib(n): return fmt_bytes(n) if n is not None else "—"   # exact bytes → GiB (actual) / exact int (Σ sci); 0 → '0 B'
     def _fill_fs(self, d):
@@ -3354,21 +3378,32 @@ from pricecard import DragCard, PriceFeed, PriceChip, PRICE_MIME
 # decimal where the sensor has it. "scientific": the exact integer the kernel/RPC gave, grouped,
 # with an ≈ e-notation companion (sci_int), SI rates in B/s and bit/s, seconds as integers.
 DISPLAY = {"mode": "human"}            # 'human' | 'scientific' — persisted in QSettings display/fmt
+# UNITS — the three-choice rule: binary bytes (KiB/s … TiB/s, the default — the kernel and RPC count in 2^10),
+# decimal bytes (kB/s … TB/s, the way disks and ISPs label), or bits (kb/s … Tb/s, the way links are sold).
+# Every rate and size in the shell goes through these two, so one choice changes every surface.
+RATE_UNITS = {
+    "bytes-iec": ("binary — KiB/s · MiB/s · GiB/s · TiB/s (default)", 1024, 1, ("B", "KiB", "MiB", "GiB", "TiB")),
+    "bytes-si":  ("decimal — kB/s · MB/s · GB/s · TB/s", 1000, 1, ("B", "kB", "MB", "GB", "TB")),
+    "bits":      ("bits — kb/s · Mb/s · Gb/s · Tb/s", 1000, 8, ("b", "kb", "Mb", "Gb", "Tb")),
+}
+DISPLAY.setdefault("rate_unit", "bytes-iec")
+def _scale(v, base, names, dp):
+    i = 0
+    while v >= base and i < len(names) - 1: v /= base; i += 1
+    return f"{v:.{0 if i == 0 else dp}f} {names[i]}"
 def fmt_bytes(n):
     if n is None: return "—"
     n = int(n)
     if DISPLAY["mode"] == "scientific": return f"{sci_int(n, 4)} B"
-    for unit, div in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
-        if n >= div: return f"{n / div:.2f} {unit}"
-    return f"{n} B"
+    _l, base, _m, names = RATE_UNITS["bytes-si" if DISPLAY.get("rate_unit") == "bytes-si" else "bytes-iec"]
+    return _scale(n, base, names, 2)                                # sizes stay in bytes even when rates are in bits
 def fmt_rate(bps):
-    """bytes per second → '12.5 KiB/s' or the exact integer 'n B/s' (scientific)."""
+    """bytes per second → the chosen unit, auto-scaled to K/M/G/T; scientific = the exact integer B/s."""
     if bps is None: return "—"
     bps = int(bps)
     if DISPLAY["mode"] == "scientific": return f"{bps:,} B/s"
-    for unit, div in (("MiB/s", 1 << 20), ("KiB/s", 1 << 10)):
-        if bps >= div: return f"{bps / div:.1f} {unit}"
-    return f"{bps} B/s"
+    _l, base, mult, names = RATE_UNITS.get(DISPLAY.get("rate_unit"), RATE_UNITS["bytes-iec"])
+    return _scale(bps * mult, base, names, 1) + "/s"
 def fmt_bits(mbps):
     """PHY/link rate in Mbit/s → '78.0 Mbit/s' or exact 'n bit/s (≈e)' (scientific)."""
     if mbps is None: return "—"
@@ -7368,12 +7403,14 @@ class Main(QtWidgets.QMainWindow):
                                 "(kernel counters via 🧊 ICE netkeep: live B/s, PHY rate, signal, session time + volume).\n"
                                 "Sampled to ~/.bankon/.history — delete/shred any time in 🧊 ICE.")
         bar.addWidget(self.net_lbl)
+        self.net_lbl.setCursor(QtCore.Qt.PointingHandCursor); self.net_lbl.mousePressEvent = lambda _e: self._rate_unit_menu()
         # the format switch: actual (human, binary units labelled) ⇄ scientific (exact ints + ≈e, SI rates)
         self.fmt_btn = QtWidgets.QToolButton(); self.fmt_btn.setCheckable(True)
         self.fmt_btn.setToolTip("Display format for every number in the shell: ACTUAL (human units, KiB/MiB/GiB, 1-dp temp) "
                                 "⇄ SCIENTIFIC (the exact integer the kernel/RPC returned + ≈ e-notation, B/s, bit/s, seconds, 3-dp temp). "
                                 "Also drives the 📡 Net Log number mode.")
         DISPLAY["mode"] = QtCore.QSettings("BANKON", "bankon-qt").value("display/fmt", "human")
+        DISPLAY["rate_unit"] = QtCore.QSettings("BANKON", "bankon-qt").value("display/rate_unit", "bytes-iec")
         self.fmt_btn.setChecked(DISPLAY["mode"] == "scientific"); self._fmt_label()
         self.fmt_btn.toggled.connect(self._fmt_toggle); bar.addWidget(self.fmt_btn)
         self.zmq_lbl = QtWidgets.QLabel("  ⚡ zmq —"); self.zmq_lbl.setStyleSheet("color:#5a6b7b; " + CHIP)
@@ -7674,8 +7711,48 @@ class Main(QtWidgets.QMainWindow):
                  ("🚀 Launcher", self.ov._open_launcher, "start/stop Core + ₿ANKON, live logs"),
                  ("🌐 Web console (:8090)", lambda: webbrowser.open(CONSOLE_URL), CONSOLE_URL),
                  ("💼 WaaS — create wallet", lambda: webbrowser.open(WAAS_URL), WAAS_URL),
-                 ("🪙 ₿ price on / off", lambda: self.price.set_enabled(not self.price.enabled), "CoinGecko, public data")]
+                 ("🪙 ₿ price on / off", lambda: self.price.set_enabled(not self.price.enabled), "CoinGecko, public data"),
+                 ("₿ precision converter", self._open_converter, "BTC · mBTC · bits · sat · msat · fiat — exact, up to 18 dp, round half up")]
         return [("📊 Main events · diagnostics", row("main")), ("🧪 Advanced", row("adv")), ("🧰 Tools", tools)]
+    def _open_converter(self):
+        """₿ precision converter: exact Decimal between every Bitcoin unit (and fiat at the live 🪙 price), any number of
+        decimals up to 18, rounding ONCE, half up; flags amounts that are not whole satoshis."""
+        from services.precision import convert, UNITS, UNIT_DP, ROUNDING
+        d = QtWidgets.QDialog(self); d.setWindowTitle("₿ precision converter"); d.resize(520, 260)
+        g = QtWidgets.QGridLayout(d)
+        amt = QtWidgets.QLineEdit("1"); amt.setPlaceholderText("amount — digits only, no float rounding")
+        fu, tu = QtWidgets.QComboBox(), QtWidgets.QComboBox()
+        units = list(UNITS) + ["USD"]
+        fu.addItems(list(UNITS)); tu.addItems(units); tu.setCurrentText("sat")
+        dp = QtWidgets.QSpinBox(); dp.setRange(-1, 18); dp.setSpecialValueText("unit's own"); dp.setValue(-1)
+        dp.setToolTip("decimals in the result — 'unit's own' = its on-chain resolution (BTC 8 · mBTC 5 · bits 2 · sat 0)")
+        rnd = QtWidgets.QComboBox()
+        for k, (lab, _m) in ROUNDING.items(): rnd.addItem(lab, k)
+        _st = QtCore.QSettings("BANKON", "bankon-qt"); j = rnd.findData(_st.value("precision/rounding", "half-up")); rnd.setCurrentIndex(max(0, j))
+        rnd.currentIndexChanged.connect(lambda _i: _st.setValue("precision/rounding", rnd.currentData()))
+        out = QtWidgets.QLabel("—"); out.setStyleSheet("color:#F7931A;font-size:18px;font-weight:700;font-family:monospace")
+        out.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        det = QtWidgets.QLabel(""); det.setWordWrap(True); det.setStyleSheet("color:#8aa0b4;font-family:monospace;font-size:11px")
+        det.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        for r, (lab, w) in enumerate((("amount", amt), ("from", fu), ("to", tu), ("decimals", dp), ("last digit", rnd))):
+            g.addWidget(QtWidgets.QLabel(lab), r, 0); g.addWidget(w, r, 1)
+        g.addWidget(out, 5, 0, 1, 2); g.addWidget(det, 6, 0, 1, 2)
+        def calc(*_):
+            try:
+                px = (self.price.spot or (None,))[0] if tu.currentText() == "USD" else None
+                if tu.currentText() == "USD" and px is None: raise ValueError("no live price — turn 🪙 ₿ price on")
+                r = convert(amt.text(), fu.currentText(), tu.currentText(), None if dp.value() < 0 else dp.value(), px, rnd.currentData())
+                out.setText(f"{r['text']} {r['unit']}")
+                det.setText(f"exact: {format(r['exact'], 'f')}\n= {format(r['sats'], 'f')} sat"
+                            + ("  ·  ⚠ not a whole number of satoshis — below on-chain resolution" if r["sub_sat"] else "")
+                            + ("\nas is — the exact number, no rounding" if r["rounding"] == "as-is" else
+                               f"\n{'rounded half up' if r['rounding'] == 'half-up' else 'truncated'} at {r['dp']} dp" if r["rounded"] else f"\nexact at {r['dp']} dp — nothing to round")
+                            + (f"\nat 🪙 {px:,.2f} USD/BTC (CoinGecko spot)" if px else ""))
+            except Exception as e:
+                out.setText("—"); det.setText(f"✗ {e}")
+        for w in (amt,): w.textChanged.connect(calc)
+        for w in (fu, tu): w.currentIndexChanged.connect(calc)
+        dp.valueChanged.connect(calc); rnd.currentIndexChanged.connect(calc); calc(); d.show()
     def _show_peer_on_map(self, addr):
         self.tabs.setCurrentWidget(self.map)
         self.map.select_addr(addr)
@@ -7687,6 +7764,13 @@ class Main(QtWidgets.QMainWindow):
         self.logs.q.setText(host); self.logs.do_search()
     def _netlog_for_peer(self, addr, pid=None):
         self.tabs.setCurrentWidget(self.netlog); self.netlog.show_peer(addr, pid); self.netlog.refresh()
+    def _rate_unit_menu(self):
+        choice_menu(self, "⇅ rate units — every rate in ₿ANKON", [(k, v[0], "") for k, v in RATE_UNITS.items()],
+                    DISPLAY.get("rate_unit"), self._set_rate_unit)
+    def _set_rate_unit(self, k):
+        DISPLAY["rate_unit"] = k; QtCore.QSettings("BANKON", "bankon-qt").setValue("display/rate_unit", k)
+        if self._nt_last: self._nettotals(*self._nt_last)
+        self.statusBar().showMessage(f"⇅ rates now in {RATE_UNITS[k][0].split(' (')[0]}", 6000)
     def _fmt_label(self):
         self.fmt_btn.setText(" Σ sci " if DISPLAY["mode"] == "scientific" else " Σ actual ")
         self.fmt_btn.setStyleSheet("QToolButton{color:%s;font-weight:700;%s}" % ("#00BFFF" if DISPLAY["mode"] == "scientific" else "#8aa0b4", CHIP))

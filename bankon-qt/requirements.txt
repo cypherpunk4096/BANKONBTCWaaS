@@ -1,0 +1,12 @@
+# bankon-qt — Python requirements. Installed by ./bankon.sh (Qt step) and ./bankon-qt.sh (first run).
+# REQUIRED
+PySide6>=6.5            # the Qt Widgets UI (software-rendered on the HD 3000)
+# RECOMMENDED — every one is optional and degrades honestly when missing; listed so a fresh install gets the full app
+numpy>=1.21             # hyperreal Blue Marble globe (per-pixel sphere); without it the globe falls back to vector coasts
+Pillow>=9               # loads the Earth texture (services/earth.py)
+maxminddb>=2.0          # GeoLite2 lookups for the Net Map / Geo Map (services/geoip_service.py)
+pyzmq>=22               # ZMQ block push from bitcoind (services/zmq_service.py); without it the app polls
+psutil>=5.9             # disk-monitoring accuracy audit cross-check (services/hd_audit.py)
+mpmath>=1.2             # high-precision geodesy (services/geodesy.py)
+# Debian/Ubuntu equivalents (preferred by bankon.sh when apt is available):
+#   python3-numpy python3-pil python3-maxminddb python3-zmq python3-psutil python3-mpmath

@@ -103,6 +103,16 @@ if want qt; then
   step "Qt UI — PySide6 (software-rendered; the bankon-qt.sh launcher also self-installs it)"
   if python3 -c "import PySide6" >/dev/null 2>&1; then ok "PySide6 present"
   else run "python3 -m pip install --user pyside6"; fi
+  # the recommended modules (bankon-qt/requirements.txt): apt first on Debian/Ubuntu, pip --user for what is still missing
+  missing=""
+  for m in numpy:python3-numpy PIL:python3-pil maxminddb:python3-maxminddb zmq:python3-zmq psutil:python3-psutil mpmath:python3-mpmath; do
+    python3 -c "import ${m%%:*}" >/dev/null 2>&1 || missing="$missing ${m#*:}"
+  done
+  if [ -n "$missing" ]; then
+    if command -v apt-get >/dev/null; then run "sudo apt-get install -y$missing" || true; fi
+    python3 -m pip install --user -r "$HERE/bankon-qt/requirements.txt" >/dev/null 2>&1 && ok "Qt recommended modules installed" \
+      || warn "some optional Qt modules missing (the app degrades honestly): $missing"
+  else ok "Qt recommended modules present (numpy · Pillow · maxminddb · pyzmq · psutil · mpmath)"; fi
 fi
 
 # ── QR (receive-from-QR) ───────────────────────────────────────────────────────
