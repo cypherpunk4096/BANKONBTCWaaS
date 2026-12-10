@@ -214,3 +214,31 @@ the Console's own restarts all leave it running. The choice is explicit:
   (QSettings `core/keepalive`). OFF = closing the app runs `systemctl --user stop bitcoind`
   (RPC `stop` as the fallback).
 - **CLI:** `bankon stop` keeps Core; `bankon stop --core` stops it as well.
+
+## 🩺 Incident 2026-12-09 — 4 peers, Wi-Fi bouncing, ethernet dark, autoconnect dead
+
+What the logs showed, and what was fixed:
+
+- **Ethernet `eno1` had no carrier since the 2026-12-01 power-outage reboot** (`Link detected: no`,
+  one carrier change since boot). Its NetworkManager profile already autoconnects; no software can
+  raise a link with no electrical signal — reseat the cable or check the switch/router port, and NM
+  brings it up by itself.
+- **So the node rode Wi-Fi at −70 dBm across two mesh access points**, with powersave on: 33–51
+  supplicant disconnects and ~150 DHCP losses a day on 12-07 and 12-08. Every loss removed the route,
+  and the node logged ~26,000 `connect() … Network is unreachable` dials. Average peers fell from 31
+  (12-07) to 16 (12-08) to under 1 (12-09). Fix: `802-11-wireless.powersave = disable` on the
+  "Auto Range" connection (applies at its next reconnect).
+- **I.C.E. netkeep — the autoconnect watchdog — was crash-looping**: `bool(...).startswith` on the
+  link-DOWN path, so it died on every drop, exactly when it should retry (first crash 2026-12-05,
+  33,039 restarts, each one appending a `service-start` event to `.history`). Fixed in
+  `ice_netkeep.py`; it now stays up through drops and runs its reconnect ladder.
+- **Core's RPC server was wedged** (`getnetworkinfo` > 60 s), and the unit's `ExecStop=bitcoin-cli stop`
+  hung on it for the whole 10-minute stop timeout before systemd's SIGTERM did the clean shutdown.
+  The unit now stops Core by signal (`KillSignal=SIGINT`, no ExecStop) — the same graceful shutdown,
+  independent of RPC.
+- **The Peers·load averages were starved**: the loader took the newest N records of every kind, and
+  the failure/restart floods pushed the per-minute samples out. It now reads every segment, samples only.
+- **maxconnections 256** applied at the operator's request (2026-12-09 21:23). Outbound stays Core's
+  ~10 automatic + manual peers; the extra headroom is inbound. Peers·load now shows, per setting,
+  **cost ×, peers × and efficiency against the long-run average (= 1.00)** and a live last-hour line —
+  read 256 off that, not off a guess.

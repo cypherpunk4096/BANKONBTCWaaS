@@ -7,7 +7,9 @@ Wants=network-online.target
 Type=simple
 # -daemon must NOT be used under systemd; run in the foreground.
 ExecStart=%h/bitcoin-31.0/bin/bitcoind -datadir=%h/.bitcoin -nodaemon
-ExecStop=%h/bitcoin-31.0/bin/bitcoin-cli -datadir=%h/.bitcoin stop
+# no ExecStop: `bitcoin-cli stop` needs a responsive RPC server and hangs for the whole
+# TimeoutStopSec when RPC is wedged (2026-12-09: 10 min). SIGTERM IS Core's clean shutdown.
+KillSignal=SIGINT
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=600
