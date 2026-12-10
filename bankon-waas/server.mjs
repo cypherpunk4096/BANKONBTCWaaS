@@ -20,6 +20,7 @@ const __dir = dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.set('trust proxy', true);
 app.use(express.json({ limit: '64kb' }));
+app.get('/shared/navmenu.js', (req, res) => res.sendFile(join(__dir, '..', 'shared', 'navmenu.js')));   // the single-point menu, one file only
 app.use(express.static(join(__dir, 'public')));
 // Serve the repo docs (read-only) so the in-UI FAQ can link to the detailed guides.
 app.use('/docs', express.static(join(__dir, '..', 'docs'), { extensions: ['md'] }));

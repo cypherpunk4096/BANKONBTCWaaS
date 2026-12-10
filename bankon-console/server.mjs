@@ -40,6 +40,7 @@ app.set('trust proxy', true);
 app.use(express.json({ limit: '32kb' }));
 // no-store on HTML: the whole UI is one inline-JS index.html — a browser-cached stale copy
 // makes new tabs/features silently invisible after a UI update. Assets stay revalidate-only.
+app.get('/shared/navmenu.js', (req, res) => res.sendFile(join(__dir, '..', 'shared', 'navmenu.js')));   // the single-point menu, one file only
 app.use(express.static(join(__dir, 'public'), {
   setHeaders: (res, path) => { if (path.endsWith('.html')) res.setHeader('Cache-Control', 'no-store'); },
 }));

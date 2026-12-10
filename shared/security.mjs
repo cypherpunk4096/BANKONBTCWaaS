@@ -16,14 +16,18 @@ export function apiAuth() {
 }
 
 // Simple in-memory sliding-window rate limiter (per client IP).
-export function rateLimit({ windowMs = 60000, max = 120 } = {}) {
+// LOOPBACK gets 10× the ceiling: on this machine the Qt app, the GTK launcher, I.C.E. and a browser tab all poll
+// from 127.0.0.1, and the Qt app alone runs near 120/min — at 120 a second local client blanked panels with 429s.
+// Still a ceiling (1,200/min), so a runaway local loop is caught; remote clients keep the strict limit.
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'local']);
+export function rateLimit({ windowMs = 60000, max = 120, loopbackMax = max * 10 } = {}) {
   const hits = new Map();   // ip -> [timestamps]
   return (req, res, next) => {
     const now = Date.now();
     const ip = req.ip || req.socket?.remoteAddress || 'local';
     const arr = (hits.get(ip) || []).filter(t => now - t < windowMs);
     arr.push(now); hits.set(ip, arr);
-    if (arr.length > max) return res.status(429).json({ ok: false, error: 'rate limit exceeded — slow down' });
+    if (arr.length > (LOOPBACK.has(ip) ? loopbackMax : max)) return res.status(429).json({ ok: false, error: 'rate limit exceeded — slow down' });
     next();
   };
 }

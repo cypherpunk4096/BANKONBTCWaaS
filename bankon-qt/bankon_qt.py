@@ -3815,6 +3815,7 @@ class OracleTab(QtWidgets.QWidget):
             "avg peer ping", "network ↓ / ↑ rate", "network total ↓ / ↑",
             "network speed — tip vs headers", "connections in / out", "per peer ↓ / ↑ — by direction",
             "block data — by direction", "efficiency — in vs out", "optimal in : out",
+            "fastest to a new block", "block → connected tip", "transactions / block · per s", "settings compared (Console, 48 h)",
             "genesis", "time since last update"])
         self._pprev = {}; self._ptime = None; self._tip_hist = []        # per-peer byte deltas · tip progress
         self.f = self.diag.f                                               # statistical area (same fill API)
@@ -3917,6 +3918,8 @@ class OracleTab(QtWidgets.QWidget):
         spawn_fn(lambda: fetch_json("/api/nethealth"), self._fill_net)
         spawn("getpeerinfo", self._fill_conn, timeout=20)                   # in/out efficiency · optimal ratio
         spawn("getblockchaininfo", self._fill_speed, timeout=20)            # tip vs headers · connect rate
+        spawn_fn(lambda: fetch_json("/api/blockrace?n=24"), self._fill_race)    # who announces first · connect time
+        spawn_fn(lambda: fetch_json("/api/peerratio?hours=48"), self._fill_ratio)
         spawn_fn(self._gather_xcheck, self._fill_xcheck)           # anti-clockblock sweep
         self.science.refresh()                                     # Q3: re-measure the running block
     # ---- anti-clockblock: multi-source · multi-node · history cross-verification ----
@@ -4223,6 +4226,30 @@ class OracleTab(QtWidgets.QWidget):
         lab.setToolTip("headers − blocks from getblockchaininfo: blocks the network has announced that this node has not "
                        "connected yet. The connect rate is measured from this node's own tip over the last hour. When "
                        "blocks are already downloaded but connect slowly, the limit is validation (disk / CPU), not peers.")
+    def _fill_race(self, d):
+        if not d or not d.get("ok"): return
+        sm, L = d.get("summary") or {}, d.get("leaders") or []
+        if L:
+            top = L[0]; who = top.get("addr") or f"peer #{top['peer']}"
+            self.f["fastest to a new block"].setText(
+                f"{who} — first on {top['firsts']} of the last {sm.get('blocks')} blocks"
+                + (f" · {top['minping_ms']} ms" if top.get("minping_ms") is not None else "")
+                + ("" if top.get("stillConnected") else " · since disconnected")
+                + f"   ·  firsts from outbound {sm.get('fromOutbound', 0)} · inbound {sm.get('fromInbound', 0)}")
+            self.f["fastest to a new block"].setToolTip("\n".join(
+                f"#{x['peer']} {x.get('addr') or '?'} · {x['firsts']} firsts · median connect {x.get('medianConnect_s')} s"
+                + ("" if x.get("stillConnected") else " · gone") for x in L[:10]))
+        mc = sm.get("medianConnect_s")
+        self.f["block → connected tip"].setText(f"median {mc:.0f} s from first announcement to connected tip (last {sm.get('blocks')} blocks)" if mc is not None else "—")
+        tpb, tps = sm.get("medianTxPerBlock"), sm.get("medianTxPerS")
+        self.f["transactions / block · per s"].setText(
+            (f"median {tpb:,} tx per block" if tpb is not None else "—") + (f" · {tps:.1f} tx/s (miner timestamps — indicative)" if tps is not None else ""))
+    def _fill_ratio(self, d):
+        if not d or not d.get("ok"): return
+        rows = sorted(d.get("settings") or [], key=lambda x: -x.get("samples", 0))
+        self.f["settings compared (Console, 48 h)"].setText("  ·  ".join(
+            f"{x['setting']}: {x['avgOut'] or 0:.0f} out : {x['avgIn'] or 0:.0f} in, ↓{fmt_rate(int(x['down_Bps'] or 0))} ↑{fmt_rate(int(x['up_Bps'] or 0))}"
+            + (f", cost ×{x['cost_x']:.2f}" if x.get("cost_x") else "") + f" ({x['samples']} min)" for x in rows[:4]) or "collecting (one sample a minute)")
     def _fill_conn(self, peers, stale):
         if not peers: return
         now = time.monotonic(); dt = (now - self._ptime) if self._ptime else None
@@ -7280,6 +7307,10 @@ class Main(QtWidgets.QMainWindow):
         self.tabs.on_price_drop = self._pin_price
         self.price.updated.connect(self._price_cards_update); self.price.failed.connect(self._price_cards_error)
         bar = self.addToolBar("main")
+        # ☰ the single tab point — every view in one accordioned menu (navmenu.py, a module; web twin: shared/navmenu.js)
+        from navmenu import NavMenuButton
+        self.navbtn = NavMenuButton(self._nav_groups, "☰ ₿ANKON", QtCore.QSettings("BANKON", "bankon-qt")); bar.addWidget(self.navbtn)
+        QtGui.QShortcut(QtGui.QKeySequence("Ctrl+K"), self, activated=self.navbtn.open)
         ref = QtWidgets.QPushButton("↻ Refresh"); ref.clicked.connect(self.do_refresh); bar.addWidget(ref)
         bar.addWidget(QtWidgets.QLabel("  refresh "))
         self.rate = QtWidgets.QComboBox()
@@ -7630,6 +7661,21 @@ class Main(QtWidgets.QMainWindow):
         if save:
             QtCore.QSettings("BANKON", "bankon-qt").setValue("banner/dock", where)
             self.statusBar().showMessage(f"banner docked {where}", 4000)
+    def _nav_groups(self):
+        """The accordion's contents, read fresh from the two tab rows (drag/move a tab and the menu follows)."""
+        def row(key):
+            b = self.tabs.bars.get(key); out = []
+            if b is None: return out
+            for i in range(b.count()):
+                w = b.tabData(i)
+                out.append((b.tabText(i) or "·", (lambda w=w: self.tabs.setCurrentWidget(w)), None))
+            return out
+        tools = [("🛠 Admin", self._show_admin, "every toggle + admin actions"),
+                 ("🚀 Launcher", self.ov._open_launcher, "start/stop Core + ₿ANKON, live logs"),
+                 ("🌐 Web console (:8090)", lambda: webbrowser.open(CONSOLE_URL), CONSOLE_URL),
+                 ("💼 WaaS — create wallet", lambda: webbrowser.open(WAAS_URL), WAAS_URL),
+                 ("🪙 ₿ price on / off", lambda: self.price.set_enabled(not self.price.enabled), "CoinGecko, public data")]
+        return [("📊 Main events · diagnostics", row("main")), ("🧪 Advanced", row("adv")), ("🧰 Tools", tools)]
     def _show_peer_on_map(self, addr):
         self.tabs.setCurrentWidget(self.map)
         self.map.select_addr(addr)

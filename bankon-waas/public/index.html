@@ -63,7 +63,7 @@
   <h1>₿ANKON WaaS ₿ANKON ₿TC <small>Wallet&nbsp;as&nbsp;a&nbsp;Service · non-custodial</small></h1>
   <p class="muted">Your keys and passphrase are generated <b>here, in your browser</b>. BANKON never receives them — only a public watch-only descriptor is sent so the node can show balances and prepare unsigned transactions.</p>
 
-  <div class="wtabs"><button id="wt-wallet" class="on">₿ Wallet</button><button id="wt-ordinals">🜚 Ordinals</button><a class="faqlink" href="/faq.html" title="FAQ — custody, wallet types &amp; SegWit, air-gapped signing, ordinals">❓ FAQ</a></div>
+  <div class="wtabs"><span id="bnav"></span><button id="wt-wallet" class="on">₿ Wallet</button><button id="wt-ordinals">🜚 Ordinals</button><a class="faqlink" href="/faq.html" title="FAQ — custody, wallet types &amp; SegWit, air-gapped signing, ordinals">❓ FAQ</a></div>
   <div id="tab-wallet">
 
   <fieldset>
@@ -481,5 +481,10 @@
       `<details><summary>outputs (raw)</summary><pre>${JSON.stringify(r.outputs, null, 2)}</pre></details>`;
   };
 </script>
+<script src="/shared/navmenu.js"></script>
+<script>BankonNav.mount(document.getElementById('bnav'), () => [
+  { title: '💼 Wallet', items: [ { label: '₿ Wallet', go: () => document.getElementById('wt-wallet').click() }, { label: '🜚 Ordinals', go: () => document.getElementById('wt-ordinals').click() }, { label: '❓ FAQ', href: '/faq.html', target: '_self' }, { label: '🔒 Offline signer', href: '/offline-client.html' } ] },
+  { title: '📊 Diagnostics (Console :8090)', items: [ { label: 'Overview', href: 'http://127.0.0.1:8090/' }, { label: 'Block race', href: 'http://127.0.0.1:8090/api/blockrace?n=24' }, { label: 'Peer efficiency', href: 'http://127.0.0.1:8090/api/peerratio?hours=6' } ] }
+], { label: '☰' });</script>
 </body>
 </html>

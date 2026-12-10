@@ -92,7 +92,7 @@
   </label>
   <a class="waas" href="http://127.0.0.1:8088" target="_blank" rel="noopener">+ Create Wallet</a>
 </header>
-<nav id="tabs"></nav>
+<div style="display:flex;gap:.5rem;align-items:center"><span id="bnav"></span><nav id="tabs" style="flex:1"></nav></div>
 <main>
   <div class="panel active" id="p-overview"></div>
   <div class="panel" id="p-blocks"></div>
@@ -115,6 +115,13 @@ const $=s=>document.querySelector(s); let cur='overview', level=0, timer=null;
 let lastSyncHeight=null;   // for "+N blocks since last refresh"
 const IDX={tip:0,t:0,tx:0,rate:0,spin:0,first:0,txt:''};   // Indexes "crunching" state
 const OMEAS={rows:[],seen:new Set(),primed:false};         // BTC.oracle auto-measure (new-block stream)
+const _navGroups=()=>{const btns=[...document.querySelectorAll('#tabs button.tab')];const go=id=>()=>{const i=TABS.findIndex(t=>t[0]===id);if(i>=0)select(id,btns[i]);};
+  const pick=ids=>TABS.filter(t=>ids.includes(t[0])).map(([id,l])=>({label:l,go:go(id)}));
+  return [{title:'📊 Main events · diagnostics',items:pick(['overview','node','logs','blocks','mempool','network'])},
+          {title:'🧪 Advanced',items:pick(['indexes','oracle','reference','console','monitor'])},
+          {title:'💼 Wallets',items:pick(['wallets','create','ordinals']).concat([{label:'Open the WaaS (:8088)',href:'http://127.0.0.1:8088'}])},
+          {title:'🧰 Tools',items:[{label:'API: block race',href:'/api/blockrace?n=24'},{label:'API: peer efficiency',href:'/api/peerratio?hours=6'},{label:'API: hygiene',href:'/api/hygiene'}]}];};
+const _navS=document.createElement('script');_navS.src='/shared/navmenu.js';_navS.onload=()=>BankonNav.mount(document.getElementById('bnav'),_navGroups,{label:'☰ ₿ANKON'});document.head.appendChild(_navS);
 const nav=$('#tabs'); TABS.forEach(([id,label],i)=>{const b=document.createElement('button');b.className='tab'+(i===0?' active':'');b.textContent=label;b.onclick=()=>select(id,b);nav.appendChild(b);});
 $('#lvl').querySelectorAll('button').forEach(b=>b.onclick=()=>{level=+b.dataset.l;$('#lvl').querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));render();});
 const node=()=>$('#node').value;

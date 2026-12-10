@@ -70,3 +70,8 @@ and declares its capability **as it is, not as aspired**:
 
 Each release re-reads this list against CP2048-QR; a claim that stops being true is removed, not
 softened.
+
+## Local rate limit
+`shared/security.mjs` keeps 120 requests/min per remote IP; **loopback gets 1,200/min**. On this machine the Qt app
+alone polls near 120/min, so a second local client (a browser tab on the Console, I.C.E., a test) was being refused
+with 429 and panels went blank. The loopback ceiling stays a ceiling — a runaway local loop is still caught.
