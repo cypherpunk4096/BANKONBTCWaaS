@@ -1529,17 +1529,30 @@ function _coreUsage() {
   const st = _rd(`/proc/${pid}/stat`); if (!st) return null;
   const f = st.slice(st.lastIndexOf(')') + 2).split(' ');
   const jiff = parseInt(f[11], 10) + parseInt(f[12], 10), now = Date.now() / 1000;
+  // NANOSECOND truth: schedstat (ns on CPU) summed over every thread, against process.hrtime (ns, monotonic)
+  let ns = 0n; try { for (const tid of readdirSync(`/proc/${pid}/task`)) { const x = _rd(`/proc/${pid}/task/${tid}/schedstat`); if (x) ns += BigInt(x.split(' ')[0]); } } catch { ns = null; }
+  const hr = process.hrtime.bigint();
   let rssKiB = null, threads = null;
   for (const l of (_rd(`/proc/${pid}/status`) || '').split('\n')) {
     if (l.startsWith('VmRSS:')) rssKiB = parseInt(l.split(/\s+/)[1], 10);
     else if (l.startsWith('Threads:')) threads = parseInt(l.split(/\s+/)[1], 10);
   }
-  const out = { pid, rssKiB, threads, cpuPct: null, hostPct: null };   // cpuPct = % of ONE core · hostPct = % of the host
+  const out = { pid, rssKiB, threads, cpuPct: null, hostPct: null, cpuPct18: null, hostPct18: null };   // % of ONE core · % of the host
+  const pct18 = (num, den) => {                                        // exact BigInt division → an 18-decimal string, half up
+    const q = num * 100n * 10n ** 19n / den, r = (q + 5n) / 10n, i = r / 10n ** 18n, fr = (r % 10n ** 18n).toString().padStart(18, '0');
+    return `${i}.${fr}`;
+  };
   if (_corePrev && _corePrev.pid === pid && now > _corePrev.t) {
-    const core = (jiff - _corePrev.jiff) / CLK_TCK / (now - _corePrev.t) * 100;
-    out.cpuPct = +core.toFixed(1); out.hostPct = +(core / oscpus().length).toFixed(1);
+    if (ns !== null && _corePrev.ns !== null && hr > _corePrev.hr) {
+      const dc = ns - _corePrev.ns, dw = hr - _corePrev.hr, n = BigInt(oscpus().length);
+      out.cpuPct18 = pct18(dc, dw); out.hostPct18 = pct18(dc, dw * n); out.cpu_ns = dc.toString(); out.wall_ns = dw.toString();
+      out.cpuPct = +(+out.cpuPct18).toFixed(1); out.hostPct = +(+out.hostPct18).toFixed(1);
+    } else {
+      const core = (jiff - _corePrev.jiff) / CLK_TCK / (now - _corePrev.t) * 100;
+      out.cpuPct = +core.toFixed(1); out.hostPct = +(core / oscpus().length).toFixed(1);
+    }
   }
-  _corePrev = { pid, jiff, t: now };
+  _corePrev = { pid, jiff, t: now, ns, hr };
   return out;
 }
 app.get('/api/system', async (req, res) => {

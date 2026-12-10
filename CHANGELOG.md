@@ -25,6 +25,9 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **Chart desk, TradingView quality:** lightweight-charts techniques re-implemented (ticks, weighted time axis, candle geometry, crisp pixels, axis-label crosshair, last-value line, right offset, persistent legend); studies only on price and only with enough data; page dropdown; network page from the Console's peer history.
+- **CPU in nanoseconds** (schedstat, all threads, 18 dp) in the resource tool, the Console and the Overview. **Geo Map price isolation** (lazy price client).
+- **Note:** offscreen test runs had been closing a full app instance, and its 'auto-wipe on exit' deleted ~/.bankon/.history; tests now use a scratch history dir.
 - **📒 Node book:** every connected node recorded (store 4096), preferred list = fastest N following maxconnections, last-256 view, first-block wins, seed hostnames keyed by real IP; updater top-ups prefer it; Qt dialog.
 - **Overview log panel:** 🩺 diagnostics row (tip, first announcer, announce→tip, peers, tx relay, warnings) under the buttons; depth buttons that flash their own result; log sizes as bytes / KiB / kB (also on the Logs tab).
 - **Chart desk:** volume / MACD / RSI panes readable at a glance — headers with live coloured values, scales, direction-coloured volume, named MACD crossover, shaded RSI zones, more height; ⤢ pop-out window in sync.

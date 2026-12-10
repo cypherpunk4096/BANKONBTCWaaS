@@ -901,8 +901,8 @@ class OverviewTab(QtWidgets.QWidget):
         self.desk = ChartDesk(QtCore.QSettings("BANKON", "bankon-qt"), menu_fn=choice_menu)
         self.desk.add_page("runway", "💾 runway", self.runchart)
         self.desk.add_series("price", "🪙 ₿ price", chooser=PRICE_CHOOSER)
-        self.desk.add_series("fees", "⛽ fees", chooser={"days": [(1, "24 h"), (7, "7 d"), (30, "30 d")]}, unit="sat/vB")
-        self.desk.add_series("net", "🕸 network", chooser={"days": [(1, "24 h"), (3, "3 d"), (7, "7 d")]}, unit="B/s")
+        self.desk.add_series("fees", "⛽ fees", chooser={"days": [(1, "24 h"), (7, "7 d"), (30, "30 d")]}, unit="sat/vB", studies=False)
+        self.desk.add_series("net", "🕸 network", chooser={"days": [(1, "24 h"), (3, "3 d"), (7, "7 d")]}, unit="B/s", studies=False)
         self.desk.request.connect(self._desk_request); self._vs_loaded = False
         self.desk.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)   # the strip never squeezes the file list
         body.addWidget(self.desk, 3)
@@ -1112,11 +1112,15 @@ class OverviewTab(QtWidgets.QWidget):
         sci = DISPLAY["mode"] == "scientific"
         cpu = d.get("cpuPct"); core = d.get("core") or {}
         cpu_s = f"{cpu:.0f}%" if cpu is not None else "—"
-        if core.get("hostPct") is not None:                          # bitcoind's OWN consumption, /proc exact
+        if core.get("hostPct18") and sci:                           # Σ scientific: nanosecond-exact, 18 decimals
+            cpu_s += f"  ·  ₿ {core['hostPct18']}% of host ({core['cpuPct18']}% of a core)"
+        elif core.get("hostPct") is not None:                        # bitcoind's OWN consumption, /proc exact
             cpu_s += f"  ·  ₿ {core['hostPct']:.1f}% ({core['cpuPct']:.0f}% of a core)"
         elif core.get("pid"): cpu_s += "  ·  ₿ measuring…"
         self.f["CPU % · ₿ core"].setText(cpu_s)
-        self.f["CPU % · ₿ core"].setToolTip(f"bitcoind pid {core.get('pid', '—')} · {core.get('threads', '—')} threads · "
+        self.f["CPU % · ₿ core"].setToolTip((f"measured in nanoseconds: {core.get('cpu_ns')} ns on CPU over {core.get('wall_ns_delta') or core.get('wall_ns')} ns wall "
+                                             f"(schedstat, all threads) = {core.get('cpuPct18')}% of one core · {core.get('hostPct18')}% of the host\n" if core.get("cpuPct18") else "")
+                                            + f"bitcoind pid {core.get('pid', '—')} · {core.get('threads', '—')} threads · "
                                              f"{core.get('cpuPct', '—')} % of one core = {core.get('hostPct', '—')} % of the host"
                                              if core else "bitcoind is not running")
         mem = d.get("memUsedPct")
@@ -1183,8 +1187,17 @@ class OverviewTab(QtWidgets.QWidget):
         elif key == "net":
             hours = int(params.get("days", 1)) * 24
             def work():
-                from services import netuse
-                ser = netuse.series(netuse.load(hours), 240)            # (t, inBps, outBps, peers)
+                # the Console's peer history first: always on, one sample a minute, 48 h, never wiped by a Qt exit
+                try:
+                    rows = (fetch_json(f"/api/peerratio?hours={min(48, hours)}", timeout=12) or {}).get("series") or []
+                except Exception:
+                    rows = []
+                if len(rows) >= 2:
+                    _ax = {"bytes-iec": (1024, 1), "bytes-si": (1000, 1), "bits": (1000, 8)}.get(DISPLAY.get("rate_unit"), (1024, 1))
+                    return Series(key, "▼ data in", [(r["t"], (r.get("outRin") or 0) + (r.get("inRin") or 0)) for r in rows], unit="B/s", fmt=fmt_rate, axis=_ax,
+                                  lines={"▲ data out": [(r["t"], (r.get("outRout") or 0) + (r.get("inRout") or 0)) for r in rows]})
+                from services import netuse                                  # fallback: the Qt evidence trail
+                ser = netuse.series(netuse.load(hours), 240)
                 return Series(key, "▼ data in", [(t, i) for t, i, o, _p in ser], unit="B/s", fmt=fmt_rate,
                               lines={"▲ data out": [(t, o) for t, i, o, _p in ser]})
             spawn_fn(work, lambda s_: self.desk.set_series(key, s_, "" if s_.points else "no network samples yet — ₿ANKON logs one a minute"), fail)

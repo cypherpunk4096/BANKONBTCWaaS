@@ -258,3 +258,18 @@ Tab-by-tab, the current shipped behaviour:
   itself — *⧉ Copy* turns green and reads *✓ 250 lines*, *⬇ Save* reads *✓ saved* — for 1.6 s. **sizes ▾** on the log
   panel and the Logs tab: Core's *(1610562 bytes)* as logged (default), binary *(1.54 MiB)* or decimal *(1.61 MB)* —
   display only.
+- **Chart desk at TradingView quality (2026-12-10)** — techniques read from tradingview/lightweight-charts (Apache-2.0) and
+  re-implemented, credited in `chartdesk.py`: price-axis ticks from a power of ten divided by 2 · 2.5 · 2 in three rotations,
+  ≥ 2.5 font-heights apart (rounded in the DISPLAYED unit — KiB/s, kB/s, kb/s); weighted time axis (year > month > day >
+  hour; heaviest labels win, month/year bold); the optimal candle-width curve with wick parity, TradingView's own up/down
+  colours; crisp pixel-aligned grid, wicks and crosshair; dashed crosshair with the price boxed on the price axis and the
+  time boxed on the time axis; a dashed last-value line with its coloured axis label; a five-bar right offset; area fill
+  under line series; a legend top-left that always shows the latest values and follows the cursor. **Studies only where
+  they mean something**: MACD / RSI / ribbon / Bollinger appear on the price page only, and a study pane is drawn only
+  when there are enough points for its maths (MACD slow + signal, RSI n + 1). Pages are one readable dropdown. The
+  network page reads the Console's always-on peer history (not the Qt evidence trail, which is wiped on exit by design).
+- **CPU to the nanosecond** — bitcoind's share is measured from `/proc/<pid>/task/*/schedstat` (ns on CPU, every thread)
+  over a monotonic nanosecond clock, as an exact 18-decimal percentage (Σ scientific shows it; the tooltip gives the raw
+  ns). The Console's `/api/system` `core` does the same with BigInt maths (`cpuPct18`, `hostPct18`, `cpu_ns`, `wall_ns`).
+- **Price isolation from the Geo Map** — `pricecard.py` loads the price client only inside a fetch, so importing it for
+  the 🪙 card's drawing (as the Geo Map does) never loads network code; the only fetcher is the shell's one PriceFeed.

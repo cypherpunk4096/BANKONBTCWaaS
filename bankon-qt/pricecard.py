@@ -19,10 +19,16 @@ from decimal import Decimal
 from PySide6 import QtCore, QtGui, QtWidgets
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from services.price_service import spot_usd, hourly_usd       # inside bankon-qt
-except ImportError:                                               # dropped into another project
-    from price_service import spot_usd, hourly_usd
+
+
+def _price_api():
+    """The ONLY path to the network in this module — loaded lazily, inside a fetch, so importing pricecard for its
+    drawing (as the Geo Map does for its 🪙 card) never loads a network client. Isolation by construction."""
+    try:
+        from services.price_service import spot_usd, hourly_usd       # inside bankon-qt
+    except ImportError:                                               # dropped into another project
+        from price_service import spot_usd, hourly_usd
+    return spot_usd, hourly_usd
 
 PRICE_MIME = "application/x-bankon-price"
 ORANGE, GREEN, MUTED, GRIP = "#F7931A", "#16C784", "#8aa0b4", "#3a4b5c"
@@ -39,6 +45,7 @@ class _Fetch(QtCore.QThread):
         super().__init__(); self._backfill = backfill
     def run(self):
         try:
+            spot_usd, hourly_usd = _price_api()
             out = {"spot": spot_usd()}
             if self._backfill:
                 out["hist"] = hourly_usd(days=1)                  # last 24 h, snapped on the hour

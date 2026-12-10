@@ -447,11 +447,29 @@ def core_usage(prev=None):
     except (OSError, ValueError, IndexError):
         return None
     now = time.monotonic(); clk = os.sysconf("SC_CLK_TCK")
-    out = dict(pid=pid, rssKiB=rss, threads=thr, jiffies=jiff, t=now, cpuPct=None, hostPct=None)
+    ns = None
+    try:                                                     # NANOSECOND truth: schedstat field 1 = time on CPU, ns —
+        ns = 0                                               # summed over EVERY thread (the pid's own file is the main
+        for tid in os.listdir(f"/proc/{pid}/task"):          # thread only, which idles while the workers validate)
+            try:
+                with open(f"/proc/{pid}/task/{tid}/schedstat") as f: ns += int(f.read().split()[0])
+            except (OSError, ValueError, IndexError): pass
+    except OSError:
+        ns = None
+    wall_ns = time.monotonic_ns()
+    out = dict(pid=pid, rssKiB=rss, threads=thr, jiffies=jiff, t=now, ns=ns, wall_ns=wall_ns, cpuPct=None, hostPct=None, cpuPct18=None, hostPct18=None)
     if prev and prev.get("pid") == pid and now > prev.get("t", now):
-        dt = now - prev["t"]
-        core = (jiff - prev["jiffies"]) / clk / dt * 100.0            # % of one core
-        out["cpuPct"] = round(core, 1); out["hostPct"] = round(core / NPROC, 1)
+        if ns is not None and prev.get("ns") is not None and wall_ns > prev.get("wall_ns", wall_ns):
+            from decimal import Decimal, ROUND_HALF_UP
+            d_cpu, d_wall = ns - prev["ns"], wall_ns - prev["wall_ns"]       # both integers, nanoseconds
+            core18 = (Decimal(d_cpu) * 100 / Decimal(d_wall)).quantize(Decimal(10) ** -18, rounding=ROUND_HALF_UP)
+            host18 = (core18 / NPROC).quantize(Decimal(10) ** -18, rounding=ROUND_HALF_UP)
+            out.update(cpuPct=float(round(core18, 1)), hostPct=float(round(host18, 1)), cpuPct18=format(core18, 'f'), hostPct18=format(host18, 'f'),
+                       cpu_ns=d_cpu, wall_ns_delta=d_wall)
+        else:                                                # fallback: clock ticks (10 ms resolution)
+            dt = now - prev["t"]
+            core = (jiff - prev["jiffies"]) / clk / dt * 100.0
+            out["cpuPct"] = round(core, 1); out["hostPct"] = round(core / NPROC, 1)
     return out
 
 

@@ -15,6 +15,7 @@ Modular: PySide6 + ta.py only. The host may hand in `menu_fn(parent, title, choi
 on_pick)` for its own popover style; the fallback is a plain QMenu. Public data in, drawings out.
 """
 import time
+import math
 from PySide6 import QtWidgets, QtCore, QtGui
 
 import ta
@@ -44,14 +45,57 @@ PRICE_CHOOSER = {"kinds": [("prices", "price"), ("ohlc", "candles (OHLC)"), ("to
 
 class Series:
     """points: [(t, v)] (kind 'line') or [(t, o, h, l, c)] (kind 'candles'); volume: [(t, v)] or None."""
-    def __init__(self, key, label, points, kind="line", volume=None, unit="", fmt=None, lines=None):
+    def __init__(self, key, label, points, kind="line", volume=None, unit="", fmt=None, lines=None, axis=None):
         self.key, self.label, self.points, self.kind, self.volume, self.unit = key, label, list(points or []), kind, list(volume or []), unit
         self.fmt = fmt or (lambda v: f"{v:,.2f}")
         self.lines = lines or {}                     # extra named lines on the main pane: name → [(t, v)]
+        self.axis = axis                             # (base, mult) when the display unit scales (1024 for KiB…, 1000 for kB…)
     def closes(self):
         return [p[-1] for p in self.points]
     def times(self):
         return [p[0] for p in self.points]
+
+
+# ── from tradingview/lightweight-charts (Apache-2.0), re-implemented: the techniques that make its charts read well ──
+# price-tick-span-calculator.ts · price-tick-mark-builder.ts — the step is a power of ten divided by 2 · 2.5 · 2 in three
+# rotations; the finest step that keeps ≥ ceil(fontHeight × 2.5) px between labels wins.
+TICK_DENSITY = 2.5
+def tick_span(high, low, max_tick_span):
+    if high <= low: return 1.0
+    best = None
+    for dividers in ((2, 2.5, 2), (2, 2, 2.5), (2.5, 2, 2)):
+        span = 10 ** math.ceil(math.log10(high - low)); i = 0
+        while span / dividers[i % 3] >= max_tick_span - 1e-14: span /= dividers[i % 3]; i += 1
+        best = span if best is None else min(best, span)
+    return best
+def price_ticks(lo, hi, height_px, font_px=11):
+    mark_h = math.ceil(font_px * TICK_DENSITY)
+    span = tick_span(hi, lo, (hi - lo) * mark_h / max(1.0, height_px))
+    v = math.ceil(lo / span) * span; out = []
+    while v <= hi + 1e-9: out.append(round(v, 12)); v += span
+    return out, span
+# time-scale-point-weight-generator.ts — every tick has a WEIGHT (year > month > day > 12h > 6h > 3h > 1h > 30m …);
+# labels are placed heaviest first, so a month boundary always beats an hour mark for the space.
+_WEIGHTS = ((None, 9, "%Y"), (None, 8, "%b"), (None, 7, "%d %b"), (43200, 6, "%H:%M"), (21600, 5, "%H:%M"),
+            (10800, 4, "%H:%M"), (3600, 3, "%H:%M"), (1800, 2, "%H:%M"), (300, 1, "%H:%M"))
+def time_weight(t, prev):
+    a, b = time.gmtime(t), time.gmtime(prev)
+    if a.tm_year != b.tm_year: return 9, "%Y"
+    if a.tm_mon != b.tm_mon: return 8, "%b"
+    if a.tm_mday != b.tm_mday: return 7, "%d %b"
+    for div, w, fmt in _WEIGHTS[3:]:
+        if t // div != prev // div: return w, fmt
+    return 0, "%H:%M"
+# optimal-bar-width.ts — the candle body width for a given bar spacing (special case 2.5–4 px → 3 px; wider spacing
+# shrinks by up to 20 % along an arctan curve), and the wick parity rule so wicks centre exactly on the body.
+def optimal_candle_width(bar_spacing):
+    if 2.5 <= bar_spacing <= 4: return 3
+    coeff = 1 - 0.2 * math.atan(max(4, bar_spacing) - 4) / (math.pi * 0.5)
+    w = min(math.floor(bar_spacing * coeff), math.floor(bar_spacing))
+    w = max(1, w)
+    if w >= 2 and (w % 2) != 1: w -= 1                                # wick is 1 px: body width odd → wick centred
+    return w
+CRISP = lambda v: math.floor(v) + 0.5                                    # a 1 px line on a pixel centre: no blur
 
 
 def _nice(lo, hi, n=5):
@@ -68,7 +112,7 @@ class DeskCanvas(QtWidgets.QWidget):
         self.setMinimumHeight(120); self.setMouseTracking(True)
         self.series = None; self.notice = "no data yet"
         self.on = {k: False for k in STUDIES}; self.params = {k: v[2] for k, v in STUDIES.items()}
-        self.on["volume"] = True
+        self.on["volume"] = True; self.studies_allowed = True
         self._x0 = self._x1 = None; self._hover = None; self._drag = None
         self._cache_key = None; self._st = {}
     # ── data / view ──
@@ -78,21 +122,32 @@ class DeskCanvas(QtWidgets.QWidget):
         if on is not None: self.on[name] = on
         if param is not None: self.params[name] = param
         self._cache_key = None; self.update()
+    def _enough(self, name):
+        """A study pane only exists when its maths has enough points: MACD slow+signal, RSI n+1, ribbon/BB their period."""
+        n = len(self.series.points) if self.series else 0
+        p = self.params[name]
+        need = {"macd": (p[1] + p[2]) if isinstance(p, tuple) else 35, "rsi": (p + 1) if isinstance(p, int) else 15,
+                "ribbon": (max(p) if isinstance(p, tuple) else 55), "bollinger": (p[0] if isinstance(p, tuple) else 20)}.get(name, 1)
+        return n >= need
+    def _active(self, name):
+        if name == "volume": return self.on["volume"]
+        return self.on[name] and self.studies_allowed and self._enough(name)
     def _studies(self):
         s = self.series
-        key = (id(s), len(s.points), tuple(sorted(self.on.items())), tuple(sorted((k, str(v)) for k, v in self.params.items())))
+        key = (id(s), len(s.points), self.studies_allowed, tuple(sorted(self.on.items())), tuple(sorted((k, str(v)) for k, v in self.params.items())))
         if self._cache_key == key: return self._st
         xs = s.closes(); st = {}
-        if self.on["ribbon"]: st["ribbon"] = ta.ribbon(xs, self.params["ribbon"])
-        if self.on["bollinger"]: st["boll"] = ta.bollinger(xs, *self.params["bollinger"])
-        if self.on["macd"]: st["macd"] = ta.macd(xs, *self.params["macd"])
-        if self.on["rsi"]: st["rsi"] = ta.rsi(xs, self.params["rsi"])
+        if self._active("ribbon"): st["ribbon"] = ta.ribbon(xs, self.params["ribbon"])
+        if self._active("bollinger"): st["boll"] = ta.bollinger(xs, *self.params["bollinger"])
+        if self._active("macd"): st["macd"] = ta.macd(xs, *self.params["macd"])
+        if self._active("rsi"): st["rsi"] = ta.rsi(xs, self.params["rsi"])
         if self.on["volume"] and s.volume and self.params["volume"] == "bars+sma": st["vsma"] = ta.sma([v for _, v in s.volume], 20)
         self._cache_key, self._st = key, st
         return st
     def _span(self):
         ts = self.series.times()
-        if self._x0 is None: return ts[0], ts[-1] if ts[-1] > ts[0] else ts[0] + 1
+        step = (ts[-1] - ts[0]) / max(1, len(ts) - 1) if len(ts) > 1 else 60
+        if self._x0 is None: return ts[0], (ts[-1] + 5 * step) if ts[-1] > ts[0] else ts[0] + 1   # right offset: 5 bars
         return self._x0, self._x1
     # ── interaction: wheel = zoom in time around the cursor · drag = pan · dbl-click = reset ──
     def wheelEvent(self, e):
@@ -120,13 +175,13 @@ class DeskCanvas(QtWidgets.QWidget):
             dt = -(e.position().x() - self._drag[0]) / max(1, R - L) * (x1 - x0)
             ts = self.series.times(); span = x1 - x0
             nx0 = max(ts[0], min(ts[-1] - span, x0 + dt)); self._x0, self._x1 = nx0, nx0 + span
-        self._hover = e.position().x(); self.update()
+        self._hover = e.position().x(); self._hover_y = e.position().y(); self.update()
     # ── layout ──
     def _plot_lr(self):
         return 8, self.width() - 64
     def _panes(self):
         h = self.height() - 18; y = 4; panes = {}
-        subs = [k for k in ("macd", "rsi") if self.on[k]]
+        subs = [k for k in ("macd", "rsi") if self._active(k)]
         vol = self.on["volume"] and bool(self.series and self.series.volume)
         n_sub = len(subs) + (1 if vol else 0)
         share = {0: 0.0, 1: 0.24, 2: 0.22, 3: 0.19}[n_sub]                       # each lower pane's share of the height
@@ -160,12 +215,19 @@ class DeskCanvas(QtWidgets.QWidget):
         if not vals: vals = [0.0, 1.0]
         lo, hi = min(vals), max(vals); pad = (hi - lo) * 0.06 or 1.0; lo -= pad; hi += pad
         yof = lambda v: py + ph - (v - lo) / (hi - lo) * (ph - 8) - 4
-        qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1))
-        for v in _nice(lo, hi, 5):
-            if lo <= v <= hi:
-                y = yof(v); qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1)); qp.drawLine(QtCore.QPointF(L, y), QtCore.QPointF(R, y))
-                qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QRectF(R + 3, y - 6, 60, 12), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, s.fmt(v))
+        self._yof_main, self._lohi = yof, (lo, hi, py, ph)
+        qp.setRenderHint(QtGui.QPainter.Antialiasing, False)              # grid + axes + candles: crisp, pixel-aligned
+        if s.axis:                                    # round ticks in the DISPLAYED unit (KiB/s, kB/s, kb/s), not raw bytes
+            base, mult = s.axis; top = max(abs(hi), 1) * mult; div = base ** max(0, int(math.log(top, base)))
+            tk, _span = price_ticks(lo * mult / div, hi * mult / div, ph); ticks = [v * div / mult for v in tk]
+        else:
+            ticks, _span = price_ticks(lo, hi, ph)
+        for v in ticks:
+            y = CRISP(yof(v)); qp.setPen(QtGui.QPen(QtGui.QColor("#0f2231"), 1)); qp.drawLine(QtCore.QPointF(L, y), QtCore.QPointF(R, y))
+            qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QRectF(R + 6, y - 6, 58, 12), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, s.fmt(v))
+        qp.setPen(QtGui.QPen(QtGui.QColor("#14405c"), 1)); qp.drawLine(QtCore.QPointF(CRISP(R), 4), QtCore.QPointF(CRISP(R), self.height() - 16))   # price-axis border
         self._time_axis(qp, x0, x1, xof, self.height() - 14)
+        qp.setRenderHint(QtGui.QPainter.Antialiasing, True)
         if "boll" in st:
             mid, up, lo_ = st["boll"]
             path = QtGui.QPainterPath(); started = False
@@ -184,13 +246,36 @@ class DeskCanvas(QtWidgets.QWidget):
             for line, col in zip(st["ribbon"], RIBBON):
                 self._line(qp, ts, line, i0, i1, xof, yof, QtGui.QColor(col), 1.0)
         if s.kind == "candles":
-            n = max(1, i1 - i0); cw = max(1.5, (R - L) / max(1, (x1 - x0) / max(1, (ts[-1] - ts[0]) / max(1, len(ts) - 1))) * 0.6)
+            step = (ts[-1] - ts[0]) / max(1, len(ts) - 1); bar_spacing = (R - L) * step / max(1, x1 - x0)
+            cw = optimal_candle_width(bar_spacing); half = cw // 2
+            qp.setRenderHint(QtGui.QPainter.Antialiasing, False)
             for t, o, h, l, c in s.points[i0:i1]:
-                x = xof(t); col = QtGui.QColor(GREEN if c >= o else RED)
-                qp.setPen(QtGui.QPen(col, 1)); qp.drawLine(QtCore.QPointF(x, yof(h)), QtCore.QPointF(x, yof(l)))
-                qp.setBrush(col); qp.drawRect(QtCore.QRectF(x - cw / 2, min(yof(o), yof(c)), cw, max(1.0, abs(yof(o) - yof(c)))))
+                x = round(xof(t)); col = QtGui.QColor("#26a69a" if c >= o else "#ef5350")       # TradingView's own up/down
+                qp.setPen(QtCore.Qt.NoPen); qp.setBrush(col)
+                qp.drawRect(QtCore.QRect(x, round(yof(h)), 1, max(1, round(yof(l)) - round(yof(h)))))   # wick, 1 px, centred
+                top, bot = round(min(yof(o), yof(c))), round(max(yof(o), yof(c)))
+                qp.drawRect(QtCore.QRect(x - half, top, cw, max(1, bot - top)))
+            qp.setRenderHint(QtGui.QPainter.Antialiasing, True)
         else:
-            self._line(qp, ts, s.closes(), i0, i1, xof, yof, QtGui.QColor(ORANGE), 1.6)
+            closes = s.closes(); grad = QtGui.QLinearGradient(0, py, 0, py + ph)
+            grad.setColorAt(0, QtGui.QColor(247, 147, 26, 70)); grad.setColorAt(1, QtGui.QColor(247, 147, 26, 0))
+            area = QtGui.QPainterPath(); first = None
+            for i in range(i0, min(i1, len(closes))):
+                if closes[i] is None: continue
+                pt = QtCore.QPointF(xof(ts[i]), yof(closes[i]))
+                if first is None: area.moveTo(pt.x(), py + ph); area.lineTo(pt); first = pt
+                else: area.lineTo(pt)
+            if first is not None:
+                area.lineTo(area.currentPosition().x(), py + ph); area.closeSubpath()
+                qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QBrush(grad)); qp.drawPath(area)          # TradingView-style area fill
+            self._line(qp, ts, closes, i0, i1, xof, yof, QtGui.QColor(ORANGE), 2.0)
+        # LAST-VALUE line + axis label (series-last-price-animation / price-axis-view): dashed, coloured by direction
+        lastc = s.closes()[-1]; prevc = s.closes()[-2] if len(s.points) > 1 else lastc
+        if lastc is not None and lo <= lastc <= hi:
+            lcol = QtGui.QColor("#26a69a" if (lastc >= (prevc or lastc)) else "#ef5350")
+            y = CRISP(yof(lastc)); qp.setRenderHint(QtGui.QPainter.Antialiasing, False)
+            qp.setPen(QtGui.QPen(lcol, 1, QtCore.Qt.DashLine)); qp.drawLine(QtCore.QPointF(L, y), QtCore.QPointF(R, y))
+            self._axis_label(qp, R, y, s.fmt(lastc), lcol); qp.setRenderHint(QtGui.QPainter.Antialiasing, True)
         for name, line in s.lines.items():
             pts = [(t, v) for t, v in line if v is not None]
             self._line(qp, [t for t, _ in pts], [v for _, v in pts], 0, len(pts), xof, yof, QtGui.QColor(BLUE), 1.0)
@@ -255,29 +340,71 @@ class DeskCanvas(QtWidgets.QWidget):
                 qp.setPen(QtGui.QPen(QtGui.QColor(col), 1, QtCore.Qt.DashLine if lvl != 50 else QtCore.Qt.SolidLine)); qp.drawLine(QtCore.QPointF(L, ryof(lvl)), QtCore.QPointF(R, ryof(lvl)))
                 self._scale(qp, ryof(lvl), str(lvl), col if lvl != 50 else MUTED)
             self._line(qp, ts, r, i0, i1, xof, ryof, QtGui.QColor("#B794FF"), 1.8)
-        # crosshair + readout
+        if self._hover is None or not (L <= self._hover <= R):           # LEGEND at rest: the latest values, always visible
+            p = s.points[-1]; prev = s.points[-2][-1] if len(s.points) > 1 else None
+            f = qp.font(); f.setPointSize(8); qp.setFont(f); fm = QtGui.QFontMetricsF(f); lx = L + 6
+            if s.kind == "candles":
+                o, h, l, c = p[1:5]; colv = "#26a69a" if c >= o else "#ef5350"
+                items = [(s.label, INK), (f"O {s.fmt(o)}", None), (f"H {s.fmt(h)}", None), (f"L {s.fmt(l)}", None), (f"C {s.fmt(c)}", None)]
+            else:
+                c = p[1]; colv = "#F7931A"
+                items = [(f"{s.label} {s.fmt(c)}", None)] + [(f"{name} {s.fmt(line[-1][1])}", BLUE) for name, line in s.lines.items() if line and line[-1][1] is not None]
+            if prev and s.kind == "candles": items.append((f"{(c - prev) / prev * 100:+.2f}%", None))
+            qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(7, 13, 20, 200))
+            qp.drawRect(QtCore.QRectF(lx - 4, 6, sum(fm.horizontalAdvance(t) + 10 for t, _ in items) + 4, fm.height() + 4))
+            for t, col in items:
+                qp.setPen(QtGui.QColor(col or colv)); qp.drawText(QtCore.QPointF(lx, 8 + fm.ascent()), t); lx += fm.horizontalAdvance(t) + 10
+        # CROSSHAIR — lightweight-charts style: dashed vertical + horizontal lines, the price in a box on the price axis,
+        # the time in a box on the time axis, and the bar's values in the top-left legend (not a floating card)
         if self._hover is not None and L <= self._hover <= R:
             tx = x0 + (self._hover - L) / max(1, R - L) * (x1 - x0)
-            i = min(range(len(ts)), key=lambda k: abs(ts[k] - tx)); x = xof(ts[i])
-            qp.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 60), 1, QtCore.Qt.DashLine)); qp.drawLine(QtCore.QPointF(x, 4), QtCore.QPointF(x, self.height() - 16))
-            p = s.points[i]
-            rows = [time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(p[0]))]
-            rows.append(("O %s  H %s  L %s  C %s" % tuple(s.fmt(v) for v in p[1:5])) if s.kind == "candles" else f"{s.label}: {s.fmt(p[1])} {s.unit}".strip())
-            if s.volume:
-                j = min(range(len(s.volume)), key=lambda k: abs(s.volume[k][0] - p[0])); rows.append(f"volume {s.fmt(s.volume[j][1])}")
-            for name, line in s.lines.items():
-                near = min(line, key=lambda q: abs(q[0] - p[0]), default=None)
-                if near and near[1] is not None: rows.append(f"{name}: {s.fmt(near[1])} {s.unit}".strip())
-            if "boll" in st and st["boll"][1][i] is not None: rows.append(f"bollinger {s.fmt(st['boll'][2][i])} … {s.fmt(st['boll'][1][i])}")
-            if "ribbon" in st: rows.append("ribbon " + " · ".join(s.fmt(l[i]) for l in st["ribbon"] if l[i] is not None))
-            if "macd" in st and st["macd"][0][i] is not None: rows.append(f"MACD {st['macd'][0][i]:+.2f}  signal {st['macd'][1][i] if st['macd'][1][i] is None else round(st['macd'][1][i], 2)}  hist {st['macd'][2][i] if st['macd'][2][i] is None else round(st['macd'][2][i], 2)}")
-            if "rsi" in st and st["rsi"][i] is not None: rows.append(f"RSI {st['rsi'][i]:.1f}")
-            fm = QtGui.QFontMetricsF(qp.font()); tw = max(fm.horizontalAdvance(r) for r in rows) + 14; th = 6 + 13 * len(rows)
-            bx = x + 10 if x + 10 + tw < R else x - 10 - tw; by = 8
-            qp.setPen(QtGui.QPen(QtGui.QColor(ORANGE), 1)); qp.setBrush(QtGui.QColor(4, 7, 12, 230)); qp.drawRoundedRect(QtCore.QRectF(bx, by, tw, th), 4, 4)
-            for k, r in enumerate(rows):
-                qp.setPen(QtGui.QColor(ORANGE if k == 1 else INK)); qp.drawText(QtCore.QPointF(bx + 7, by + 13 + 13 * k), r)
+            i = min(range(len(ts)), key=lambda k: abs(ts[k] - tx)); x = CRISP(xof(ts[i])); p = s.points[i]
+            qp.setRenderHint(QtGui.QPainter.Antialiasing, False)
+            pen = QtGui.QPen(QtGui.QColor(149, 152, 161, 150), 1, QtCore.Qt.DashLine)
+            qp.setPen(pen); qp.drawLine(QtCore.QPointF(x, 4), QtCore.QPointF(x, self.height() - 16))
+            hy = getattr(self, "_hover_y", None)
+            if hy is not None and 4 <= hy <= self.height() - 16:
+                y = CRISP(hy); qp.drawLine(QtCore.QPointF(L, y), QtCore.QPointF(R, y))
+                main_lo, main_hi, mpy, mph = self._lohi
+                if mpy <= hy <= mpy + mph:                                # price at the cursor, on the price axis
+                    v = main_lo + (mpy + mph - 4 - hy) / max(1, mph - 8) * (main_hi - main_lo)
+                    self._axis_label(qp, R, y, s.fmt(v), QtGui.QColor("#363a45"))
+            tl = time.strftime("%a %d %b %y  %H:%M", time.gmtime(p[0])); f = qp.font(); fm = QtGui.QFontMetricsF(f)
+            tw = fm.horizontalAdvance(tl) + 12; bx = max(L, min(x - tw / 2, R - tw)); by = self.height() - 15
+            qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor("#363a45")); qp.drawRoundedRect(QtCore.QRectF(bx, by, tw, 14), 2, 2)
+            qp.setPen(QtGui.QColor("#ffffff")); qp.drawText(QtCore.QRectF(bx, by, tw, 14), QtCore.Qt.AlignCenter, tl)
+            qp.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            # top-left LEGEND — O H L C and the change of this bar, coloured by direction
+            prev = s.points[i - 1][-1] if i > 0 else None
+            if s.kind == "candles":
+                o, h, l, c = p[1:5]; up = c >= o; ch = (c - prev) / prev * 100 if prev else None
+                items = [(s.label, INK), (f"O {s.fmt(o)}", None), (f"H {s.fmt(h)}", None), (f"L {s.fmt(l)}", None), (f"C {s.fmt(c)}", None)]
+                if ch is not None: items.append((f"{ch:+.2f}%", None))
+                colv = "#26a69a" if up else "#ef5350"
+            else:
+                c = p[1]; ch = (c - prev) / prev * 100 if prev else None; colv = "#26a69a" if (prev is None or c >= prev) else "#ef5350"
+                items = [(s.label, INK), (f"{s.fmt(c)} {s.unit}".strip(), None)] + ([(f"{ch:+.2f}%", None)] if ch is not None else [])
+                for name, line in s.lines.items():
+                    near = min(line, key=lambda q: abs(q[0] - p[0]), default=None)
+                    if near and near[1] is not None: items.append((f"{name} {s.fmt(near[1])}", BLUE))
+            lx = L + 6; f.setPointSize(8); qp.setFont(f); fm = QtGui.QFontMetricsF(f)
+            qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(7, 13, 20, 200))
+            qp.drawRect(QtCore.QRectF(lx - 4, 6, sum(fm.horizontalAdvance(t) + 10 for t, _ in items) + 4, fm.height() + 4))
+            for t, col in items:
+                qp.setPen(QtGui.QColor(col or colv)); qp.drawText(QtCore.QPointF(lx, 8 + fm.ascent()), t); lx += fm.horizontalAdvance(t) + 10
+            # study values at this bar, one quiet line under the legend
+            extra = []
+            if "boll" in st and st["boll"][1][i] is not None: extra.append(f"BB {s.fmt(st['boll'][2][i])} – {s.fmt(st['boll'][1][i])}")
+            if "ribbon" in st: extra.append("EMA " + " · ".join(s.fmt(l_[i]) for l_ in st["ribbon"] if l_[i] is not None))
+            if "macd" in st and st["macd"][0][i] is not None and st["macd"][1][i] is not None: extra.append(f"MACD {st['macd'][0][i]:+.2f} / {st['macd'][1][i]:+.2f}")
+            if "rsi" in st and st["rsi"][i] is not None: extra.append(f"RSI {st['rsi'][i]:.1f}")
+            if extra:
+                f.setPointSize(7); qp.setFont(f); qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QPointF(L + 6, 24 + fm.ascent()), "   ".join(extra))
         qp.end()
+    def _axis_label(self, qp, R, y, text, bg, fg="#ffffff"):
+        f = qp.font(); fm = QtGui.QFontMetricsF(f); w = fm.horizontalAdvance(text) + 10; h = fm.height() + 3
+        qp.setPen(QtCore.Qt.NoPen); qp.setBrush(bg); qp.drawRoundedRect(QtCore.QRectF(R + 1, y - h / 2, min(w, self.width() - R - 3), h), 2, 2)
+        qp.setPen(QtGui.QColor(fg)); qp.drawText(QtCore.QRectF(R + 6, y - h / 2, w, h), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, text)
     def _line(self, qp, ts, ys, i0, i1, xof, yof, col, w):
         path = QtGui.QPainterPath(); started = False
         for i in range(i0, min(i1, len(ys))):
@@ -308,18 +435,26 @@ class DeskCanvas(QtWidgets.QWidget):
             if a >= d: return f"{v / d:.1f}{u}"
         return f"{v:.0f}" if a >= 10 else f"{v:.2f}"
     def _time_axis(self, qp, x0, x1, xof, y):
-        span = max(1, x1 - x0); L, R = self._plot_lr()
-        # the label step follows the PIXELS: the coarsest step that keeps ≥ 64 px between labels
-        for step, fmt in ((3600, "%H:%M"), (3 * 3600, "%H:%M"), (6 * 3600, "%H:%M"), (12 * 3600, "%d %H:%M"), (86400, "%m-%d"),
-                          (2 * 86400, "%m-%d"), (7 * 86400, "%m-%d"), (14 * 86400, "%m-%d"), (30 * 86400, "%Y-%m"), (90 * 86400, "%Y-%m"), (365 * 86400, "%Y")):
-            if (R - L) / (span / step) >= 64: break
-        t = int(x0 / step) * step
+        """Weighted time marks (lightweight-charts): candidate marks at the finest step that fits, each weighted by the
+        boundary it crosses; heaviest first, a mark is kept only if ≥ 8 px clear of the ones already kept. Year and month
+        boundaries are bold."""
+        L, R = self._plot_lr(); span = max(1, x1 - x0)
+        for step in (300, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 7 * 86400, 30 * 86400, 91 * 86400, 365 * 86400):
+            if (R - L) / (span / step) >= 22: break
+        cands, t = [], (int(x0 / step) + 1) * step
         while t <= x1:
-            if t >= x0:
-                x = xof(t); qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1)); qp.drawLine(QtCore.QPointF(x, y - 4), QtCore.QPointF(x, y))
-                qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QRectF(x - 30, y, 60, 12), QtCore.Qt.AlignHCenter, time.strftime(fmt, time.gmtime(t)))
-            t += step
-
+            w, fmt = time_weight(t, t - step); cands.append((w, t, fmt)); t += step
+        f = qp.font(); fm = QtGui.QFontMetricsF(f); kept = []
+        for w, t, fmt in sorted(cands, key=lambda c: (-c[0], c[1])):
+            lab = time.strftime(fmt, time.gmtime(t)); x = xof(t); half = fm.horizontalAdvance(lab) / 2 + 4
+            if x - half < L or x + half > R: continue
+            if all(abs(x - kx) >= half + kh + 8 for kx, kh, *_ in kept): kept.append((x, half, lab, w))
+        qp.setRenderHint(QtGui.QPainter.Antialiasing, False)
+        for x, half, lab, w in kept:
+            qp.setPen(QtGui.QPen(QtGui.QColor("#0f2231"), 1)); qp.drawLine(QtCore.QPointF(CRISP(x), 4), QtCore.QPointF(CRISP(x), y - 2))   # vertical grid
+            f.setBold(w >= 8); qp.setFont(f); qp.setPen(QtGui.QColor(INK if w >= 8 else MUTED))
+            qp.drawText(QtCore.QRectF(x - half, y, 2 * half, 12), QtCore.Qt.AlignHCenter, lab)
+        f.setBold(False); qp.setFont(f); qp.setRenderHint(QtGui.QPainter.Antialiasing, True)
 
 class ChartDesk(QtWidgets.QWidget):
     """The desk: a strip (pages · the active page's chooser · studies with ⚙) over a stack of pages.
@@ -332,8 +467,10 @@ class ChartDesk(QtWidgets.QWidget):
         self.pages, self.series, self.choosers, self._chooser_widgets = {}, {}, {}, {}
         v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(2)
         strip = QtWidgets.QHBoxLayout(); strip.setSpacing(4); self.strip = strip
-        self.group = QtWidgets.QButtonGroup(self); self.group.setExclusive(True)
-        self.page_box = QtWidgets.QHBoxLayout(); self.page_box.setSpacing(2); strip.addLayout(self.page_box)
+        self.pagebox = QtWidgets.QComboBox(); self.pagebox.setMinimumWidth(128)
+        self.pagebox.setStyleSheet("QComboBox{color:#F7931A;font-weight:700;border:1px solid #F7931A;border-radius:4px;padding:1px 6px}")
+        self.pagebox.setToolTip("what the desk draws"); self.pagebox.activated.connect(lambda i: self.show_page(self.pagebox.itemData(i)))
+        strip.addWidget(self.pagebox)
         self.chooser_box = QtWidgets.QHBoxLayout(); self.chooser_box.setSpacing(3); strip.addLayout(self.chooser_box)
         strip.addStretch(1)
         self.study_btns = {}
@@ -355,22 +492,22 @@ class ChartDesk(QtWidgets.QWidget):
     # ── pages & series ──
     def add_page(self, key, label, widget):
         self.pages[key] = widget; self.stack.addWidget(widget); self._page_button(key, label)
-    def add_series(self, key, label, chooser=None, unit="", fmt=None):
-        self.series[key] = {"label": label, "unit": unit, "fmt": fmt, "data": None}
+    def add_series(self, key, label, chooser=None, unit="", fmt=None, studies=True):
+        """studies=False for series where market studies mean nothing (bandwidth, fees): the study buttons hide."""
+        self.series[key] = {"label": label, "unit": unit, "fmt": fmt, "data": None, "studies": studies}
         self.choosers[key] = chooser; self._page_button(key, label)
         if chooser: self._build_chooser(key, chooser)
     def _page_button(self, key, label):
-        b = QtWidgets.QPushButton(label); b.setCheckable(True); b.setObjectName("secondary")
-        b.setStyleSheet("QPushButton{padding:1px 7px;font-size:10px} QPushButton:checked{color:#F7931A;border-color:#F7931A}")
-        self.group.addButton(b); self.page_box.addWidget(b); b.clicked.connect(lambda _c, k=key: self.show_page(k))
-        b._key = key
+        self.pagebox.addItem(label, key)
         if self._st and self._st.value("desk/page", "") == key: QtCore.QTimer.singleShot(0, lambda: self.show_page(key))
-        elif self.group.checkedButton() is None: b.setChecked(True); QtCore.QTimer.singleShot(0, lambda: self.show_page(key))
+        elif self.pagebox.count() == 1: QtCore.QTimer.singleShot(0, lambda: self.show_page(key))
     def show_page(self, key):
-        for b in self.group.buttons():
-            if b._key == key: b.setChecked(True)
+        j = self.pagebox.findData(key)
+        if j >= 0 and self.pagebox.currentIndex() != j: self.pagebox.setCurrentIndex(j)
         for k, w in self._chooser_widgets.items(): w.setVisible(k == key)
-        for n, b in self.study_btns.items(): b.setVisible(key in self.series)
+        allow = key in self.series and self.series[key].get("studies", True)
+        for n, b in self.study_btns.items(): b.setVisible(allow)
+        self.canvas.studies_allowed = allow
         if key in self.pages: self.stack.setCurrentWidget(self.pages[key])
         else:
             self.stack.setCurrentWidget(self.canvas); self._current = key
@@ -391,7 +528,7 @@ class ChartDesk(QtWidgets.QWidget):
         """The same chart, large: its own window with every pane, kept in sync with the desk (series + studies)."""
         w = QtWidgets.QWidget(None, QtCore.Qt.Window); w.setWindowTitle("📈 ₿ANKON chart desk — " + (self.series.get(getattr(self, "_current", ""), {}).get("label") or "chart"))
         w.resize(1180, 760); lay = QtWidgets.QVBoxLayout(w); lay.setContentsMargins(4, 4, 4, 4)
-        c = DeskCanvas(); c.on = dict(self.canvas.on); c.params = dict(self.canvas.params)
+        c = DeskCanvas(); c.on = dict(self.canvas.on); c.params = dict(self.canvas.params); c.studies_allowed = self.canvas.studies_allowed
         c.set_series(self.canvas.series, self.canvas.notice); lay.addWidget(c)
         hint = QtWidgets.QLabel("wheel = zoom in time · drag = pan · double-click = whole span · studies follow the desk's buttons")
         hint.setStyleSheet("color:#5a6b7b;font-size:10px"); lay.addWidget(hint)
