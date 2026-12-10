@@ -273,6 +273,7 @@ Tab-by-tab, the current shipped behaviour:
   ns). The Console's `/api/system` `core` does the same with BigInt maths (`cpuPct18`, `hostPct18`, `cpu_ns`, `wall_ns`).
 - **Price isolation from the Geo Map** — `pricecard.py` loads the price client only inside a fetch, so importing it for
   the 🪙 card's drawing (as the Geo Map does) never loads network code; the only fetcher is the shell's one PriceFeed.
+- **⛽ mempool — accordion (2026-12-10):** single click on the docked panel's header **opens** it; the **first double-click folds it up**; a double-click while folded (or press-and-hold, or ⤴) sends it back to its own `mempool` tab. Fold state remembered. Lowercase title.
 - **⛽ Mempool docks into the Node tab (default)** — the wide space right of the node's status and controls holds a framed
   Mempool panel (all eight readings, refreshed with the Node tab). **⤴ to its tab**, a double-click or a press-and-hold on
   the panel's header closes it back into its own Mempool tab in the menu bar; a double-click or press-and-hold on the

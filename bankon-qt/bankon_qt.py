@@ -1518,27 +1518,49 @@ class OverviewTab(QtWidgets.QWidget):
 
 
 class DockPanel(QtWidgets.QFrame):
-    """A tab's page shown inside another tab. ⤴ / double-click / press-and-hold on the header = back to its own tab."""
-    def __init__(self, title, page, on_undock):
-        super().__init__(); self.page = page; self._undock = on_undock
+    """A tab's page shown inside another tab, as an ACCORDION:
+    single click on the header = open · first double-click = fold up · double-click while folded (or press-and-hold,
+    or ⤴) = back to its own tab in the menu bar. The fold state is remembered per panel."""
+    def __init__(self, title, page, on_undock, key="dock"):
+        super().__init__(); self.page = page; self._undock = on_undock; self._key = f"dock/{key}/folded"; self._title = title
         self.setObjectName("dockpanel"); self.setStyleSheet("#dockpanel{border:1px solid #F7931A;border-radius:6px;background:#070d14}")
         v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(6, 4, 6, 6); v.setSpacing(4)
         self.head = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(self.head); h.setContentsMargins(2, 0, 0, 0)
-        t = QtWidgets.QLabel(f"<b style='color:#F7931A'>{title}</b> <span style='color:#5a6b7b'>— docked · double-click or hold the header to send it back to its tab</span>")
-        h.addWidget(t, 1)
+        self.lab = QtWidgets.QLabel(); h.addWidget(self.lab, 1)
         b = QtWidgets.QToolButton(); b.setText("⤴ to its tab"); b.setToolTip("close this panel back into its own tab in the menu bar")
         b.setStyleSheet("QToolButton{border:1px solid #2e6a8f;border-radius:4px;padding:1px 7px;color:#c9d4e0} QToolButton:hover{background:#14202e}")
         b.clicked.connect(lambda: self._undock()); h.addWidget(b)
-        self.head.setCursor(QtCore.Qt.OpenHandCursor); self.head.installEventFilter(self)
+        self.head.setCursor(QtCore.Qt.PointingHandCursor); self.head.installEventFilter(self)
         v.addWidget(self.head); v.addWidget(page, 1); page.show()
-        self._hold = QtCore.QTimer(self); self._hold.setSingleShot(True); self._hold.setInterval(550); self._hold.timeout.connect(lambda: self._undock())
-        self._press = None
+        self._hold = QtCore.QTimer(self); self._hold.setSingleShot(True); self._hold.setInterval(550); self._hold.timeout.connect(self._hold_fire)
+        self._click = QtCore.QTimer(self); self._click.setSingleShot(True)            # a click waits out the double-click window
+        self._click.setInterval(QtWidgets.QApplication.doubleClickInterval()); self._click.timeout.connect(self._single)
+        self._press = None; self._held = False
+        self.folded = QtCore.QSettings("BANKON", "bankon-qt").value(self._key, "false") == "true"; self._apply()
+    def _apply(self):
+        self.page.setVisible(not self.folded)
+        hint = "click to open · double-click again → back to its tab" if self.folded else "double-click to fold · hold → back to its tab"
+        self.lab.setText(f"<b style='color:#F7931A'>{'▸' if self.folded else '▾'} {self._title}</b> <span style='color:#5a6b7b'>— {hint}</span>")
+        self.setMaximumHeight(36 if self.folded else 16777215)
+        QtCore.QSettings("BANKON", "bankon-qt").setValue(self._key, "true" if self.folded else "false")
+    def _single(self):
+        if self.folded: self.folded = False; self._apply()        # single click OPENS the accordion
+    def _hold_fire(self):
+        self._held = True; self._click.stop(); self._undock()
     def eventFilter(self, obj, ev):
         t = ev.type()
-        if t == QtCore.QEvent.MouseButtonDblClick: self._hold.stop(); self._undock(); return True
-        if t == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton: self._press = ev.position(); self._hold.start(); return True
+        if t == QtCore.QEvent.MouseButtonDblClick:
+            self._hold.stop(); self._click.stop()
+            if not self.folded: self.folded = True; self._apply()  # first double-click: fold UP
+            else: self._undock()                                   # double-click while folded: back to the menu bar
+            return True
+        if t == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
+            self._press = ev.position(); self._held = False; self._hold.start(); return True
         if t == QtCore.QEvent.MouseMove and self._press is not None and (ev.position() - self._press).manhattanLength() > 6: self._hold.stop()
-        if t == QtCore.QEvent.MouseButtonRelease: self._hold.stop(); self._press = None
+        if t == QtCore.QEvent.MouseButtonRelease:
+            self._hold.stop()
+            if self._press is not None and not self._held: self._click.start()
+            self._press = None
         return super().eventFilter(obj, ev)
 
 
@@ -7528,7 +7550,7 @@ class Main(QtWidgets.QMainWindow):
         # sharper than inline-text emoji at tab font size
         self.tabs.setIconSize(QtCore.QSize(22, 22))
         for w, name in [(self.ov,"Overview"),(self.node,"Node"),(self.logs,"Logs"),(self.net,"Network"),(self.map,"Net Map"),
-                        (self.netlog,("📡", "Net Log")),(self.mp,"Mempool"),(self.blk,"₿locks"),(self.oracle,"₿TC.oracle"),
+                        (self.netlog,("📡", "Net Log")),(self.mp,"mempool"),(self.blk,"₿locks"),(self.oracle,"₿TC.oracle"),
                         (self.ords,"🜚 Ordinals"),(self.idx,"Indexes"),(self.ctl,"🖥 Control"),
                         (self.ice,("🧊", "I.C.E.")),(self.con,"RPC Console")]:
             if isinstance(name, tuple):
@@ -8015,18 +8037,18 @@ class Main(QtWidgets.QMainWindow):
         if getattr(self, "_mp_panel", None) is not None: self.tabs.setCurrentWidget(self.node); return
         i = self.tabs.indexOf(self.mp)
         if i >= 0: self._mp_tabpos = i; self.tabs.removeTab(i)
-        self._mp_panel = DockPanel("⛽ Mempool", self.mp, self.undock_mempool); self.node.dock.addWidget(self._mp_panel)
+        self._mp_panel = DockPanel("⛽ mempool", self.mp, self.undock_mempool, key="mempool"); self.node.dock.addWidget(self._mp_panel)
         QtCore.QSettings("BANKON", "bankon-qt").setValue("mempool/docked", "true")
         self.tabs.setCurrentWidget(self.node); self.mp.refresh()
-        self.statusBar().showMessage("⛽ Mempool docked in the Node tab — ⤴, double-click or hold its header to send it back", 6000)
+        self.statusBar().showMessage("⛽ mempool docked in the Node tab — click opens · double-click folds · double-click folded, hold or ⤴ → back to its tab", 6000)
     def undock_mempool(self):
         pnl = getattr(self, "_mp_panel", None)
         if pnl is None: return
         self._mp_panel = None; self.node.dock.removeWidget(pnl); self.mp.setParent(None); pnl.deleteLater()
         j = min(getattr(self, "_mp_tabpos", self.tabs.indexOf(self.blk)), self.tabs.count())
-        self.tabs.insertTab(j, self.mp, "Mempool"); self.tabs.setCurrentWidget(self.mp)
+        self.tabs.insertTab(j, self.mp, "mempool"); self.tabs.setCurrentWidget(self.mp)
         QtCore.QSettings("BANKON", "bankon-qt").setValue("mempool/docked", "false")
-        self.statusBar().showMessage("⛽ Mempool back in its tab — double-click or hold its tab name to dock it in the Node tab", 6000)
+        self.statusBar().showMessage("⛽ mempool back in its tab — double-click or hold its tab name to dock it in the Node tab", 6000)
     def _show_peer_on_map(self, addr):
         self.tabs.setCurrentWidget(self.map)
         self.map.select_addr(addr)
