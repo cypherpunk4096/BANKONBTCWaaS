@@ -128,7 +128,11 @@ class DeskCanvas(QtWidgets.QWidget):
         h = self.height() - 18; y = 4; panes = {}
         subs = [k for k in ("macd", "rsi") if self.on[k]]
         vol = self.on["volume"] and bool(self.series and self.series.volume)
-        sub_h = int(h * 0.19); vol_h = int(h * 0.14) if vol else 0
+        n_sub = len(subs) + (1 if vol else 0)
+        share = {0: 0.0, 1: 0.24, 2: 0.22, 3: 0.19}[n_sub]                       # each lower pane's share of the height
+        sub_h = max(64, int(h * share)) if subs else 0; vol_h = max(56, int(h * share * 0.85)) if vol else 0
+        if h - sub_h * len(subs) - vol_h < h * 0.34:                              # never squeeze the price below a third
+            k = (h * 0.66) / max(1, sub_h * len(subs) + vol_h); sub_h = int(sub_h * k); vol_h = int(vol_h * k)
         main_h = h - sub_h * len(subs) - vol_h
         panes["main"] = (y, main_h); y += main_h
         if vol: panes["volume"] = (y, vol_h); y += vol_h
@@ -194,33 +198,63 @@ class DeskCanvas(QtWidgets.QWidget):
         if "volume" in panes:
             vy, vh = panes["volume"]; vol = [(t, v) for t, v in s.volume if x0 <= t <= x1]
             vmax = max((v for _, v in vol), default=1.0) or 1.0
-            self._pane_label(qp, vy, "volume" + (f" · {s.fmt(vol[-1][1])}" if vol else ""))
+            top = vy + 18; vyof = lambda v: vy + vh - 2 - v / vmax * (vh - 22)
+            # direction of each bar: the price close at that time vs the previous close (green up · red down)
+            closes = s.closes(); tsl = ts
+            def _dir(t):
+                j = min(range(len(tsl)), key=lambda k: abs(tsl[k] - t)) if tsl else 0
+                return closes[j] >= closes[j - 1] if j > 0 else True
+            avg = sum(v for _, v in vol) / len(vol) if vol else 0
+            chips = [(f"{self._short(vol[-1][1])} {s.unit}".rstrip(), GREEN if _dir(vol[-1][0]) else RED)] if vol else []
+            if avg: chips.append((f"avg {self._short(avg)} · now {vol[-1][1] / avg:.1f}× avg", MUTED))
+            self._pane_label(qp, vy, "VOLUME", chips)
+            for frac in (0.5, 1.0):
+                yy = vyof(vmax * frac); qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1, QtCore.Qt.DotLine)); qp.drawLine(QtCore.QPointF(L, yy), QtCore.QPointF(R, yy))
+                self._scale(qp, yy, self._short(vmax * frac))
             if self.params["volume"] == "line":
-                self._line(qp, [t for t, _ in vol], [v for _, v in vol], 0, len(vol), xof, lambda v: vy + vh - v / vmax * (vh - 12) - 2, QtGui.QColor("#2e6a8f"), 1.0)
+                self._line(qp, [t for t, _ in vol], [v for _, v in vol], 0, len(vol), xof, vyof, QtGui.QColor("#4aa3d8"), 1.4)
             else:
-                bw = max(1.0, (R - L) / max(1, len(vol)) * 0.7); qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(46, 106, 143, 190))
-                for t, v in vol: qp.drawRect(QtCore.QRectF(xof(t) - bw / 2, vy + vh - v / vmax * (vh - 12) - 2, bw, v / vmax * (vh - 12)))
+                bw = max(1.0, (R - L) / max(1, len(vol)) * 0.75); qp.setPen(QtCore.Qt.NoPen)
+                for t, v in vol:
+                    qp.setBrush(QtGui.QColor(22, 199, 132, 170) if _dir(t) else QtGui.QColor(248, 81, 73, 170))
+                    qp.drawRect(QtCore.QRectF(xof(t) - bw / 2, vyof(v), bw, vy + vh - 2 - vyof(v)))
                 if "vsma" in st:
-                    vt = [t for t, _ in s.volume]; self._line(qp, vt, st["vsma"], 0, len(vt), xof, lambda v: vy + vh - v / vmax * (vh - 12) - 2, QtGui.QColor(BLUE), 1.0)
+                    vt = [t for t, _ in s.volume]; self._line(qp, vt, st["vsma"], 0, len(vt), xof, vyof, QtGui.QColor("#FFD37A"), 1.4)
         if "macd" in panes and "macd" in st:
             my, mh = panes["macd"]; line, sig, hist = st["macd"]
             mv = [abs(v) for arr in (line, sig, hist) for v in arr[i0:i1] if v is not None] or [1.0]
-            m = max(mv) or 1.0; myof = lambda v: my + mh / 2 - v / m * (mh / 2 - 8)
-            self._pane_label(qp, my, f"MACD {'·'.join(map(str, self.params['macd']))}")
-            qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1)); qp.drawLine(QtCore.QPointF(L, myof(0)), QtCore.QPointF(R, myof(0)))
+            m = max(mv) or 1.0; mid = my + 18 + (mh - 22) / 2; myof = lambda v: mid - v / m * ((mh - 22) / 2)
+            last = next((k for k in range(min(i1, len(line)) - 1, i0 - 1, -1) if line[k] is not None and sig[k] is not None), None)
+            chips = []
+            if last is not None:
+                lv, sv, hv = line[last], sig[last], hist[last] or 0.0
+                cross = "bullish — MACD above signal" if lv >= sv else "bearish — MACD below signal"
+                chips = [(f"MACD {lv:+.2f}", BLUE), (f"signal {sv:+.2f}", ORANGE), (f"hist {hv:+.2f}", GREEN if hv >= 0 else RED),
+                         (cross, GREEN if lv >= sv else RED)]
+            self._pane_label(qp, my, f"MACD {'·'.join(map(str, self.params['macd']))}", chips)
+            for v in (m, 0, -m):
+                yy = myof(v); qp.setPen(QtGui.QPen(QtGui.QColor("#2a4a63" if v == 0 else GRID), 1, QtCore.Qt.SolidLine if v == 0 else QtCore.Qt.DotLine))
+                qp.drawLine(QtCore.QPointF(L, yy), QtCore.QPointF(R, yy)); self._scale(qp, yy, f"{v:+.1f}" if v else "0")
             bw = max(1.0, (R - L) / max(1, i1 - i0) * 0.6)
             for i in range(i0, i1):
                 if hist[i] is None: continue
                 qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(22, 199, 132, 150) if hist[i] >= 0 else QtGui.QColor(248, 81, 73, 150))
                 qp.drawRect(QtCore.QRectF(xof(ts[i]) - bw / 2, min(myof(0), myof(hist[i])), bw, abs(myof(hist[i]) - myof(0))))
-            self._line(qp, ts, line, i0, i1, xof, myof, QtGui.QColor(BLUE), 1.2)
-            self._line(qp, ts, sig, i0, i1, xof, myof, QtGui.QColor(ORANGE), 1.0)
+            self._line(qp, ts, line, i0, i1, xof, myof, QtGui.QColor(BLUE), 1.8)
+            self._line(qp, ts, sig, i0, i1, xof, myof, QtGui.QColor(ORANGE), 1.5)
         if "rsi" in panes and "rsi" in st:
-            ry, rh = panes["rsi"]; r = st["rsi"]; ryof = lambda v: ry + rh - v / 100 * (rh - 12) - 2
-            self._pane_label(qp, ry, f"RSI {self.params['rsi']}")
-            for lvl, col in ((70, RED), (50, GRID), (30, GREEN)):
+            ry, rh = panes["rsi"]; r = st["rsi"]; ryof = lambda v: ry + rh - 2 - v / 100 * (rh - 22)
+            lastv = next((r[k] for k in range(min(i1, len(r)) - 1, i0 - 1, -1) if r[k] is not None), None)
+            zone = (("overbought (≥ 70)", RED) if lastv is not None and lastv >= 70 else ("oversold (≤ 30)", GREEN) if lastv is not None and lastv <= 30
+                    else ("neutral (30–70)", MUTED))
+            self._pane_label(qp, ry, f"RSI {self.params['rsi']}", ([(f"{lastv:.1f}", "#B794FF"), zone] if lastv is not None else []))
+            qp.setPen(QtCore.Qt.NoPen)
+            qp.setBrush(QtGui.QColor(248, 81, 73, 28)); qp.drawRect(QtCore.QRectF(L, ryof(100), R - L, ryof(70) - ryof(100)))   # overbought band
+            qp.setBrush(QtGui.QColor(22, 199, 132, 28)); qp.drawRect(QtCore.QRectF(L, ryof(30), R - L, ryof(0) - ryof(30)))     # oversold band
+            for lvl, col in ((70, RED), (50, "#2a4a63"), (30, GREEN)):
                 qp.setPen(QtGui.QPen(QtGui.QColor(col), 1, QtCore.Qt.DashLine if lvl != 50 else QtCore.Qt.SolidLine)); qp.drawLine(QtCore.QPointF(L, ryof(lvl)), QtCore.QPointF(R, ryof(lvl)))
-            self._line(qp, ts, r, i0, i1, xof, ryof, QtGui.QColor("#9F6BFF"), 1.2)
+                self._scale(qp, ryof(lvl), str(lvl), col if lvl != 50 else MUTED)
+            self._line(qp, ts, r, i0, i1, xof, ryof, QtGui.QColor("#B794FF"), 1.8)
         # crosshair + readout
         if self._hover is not None and L <= self._hover <= R:
             tx = x0 + (self._hover - L) / max(1, R - L) * (x1 - x0)
@@ -253,9 +287,26 @@ class DeskCanvas(QtWidgets.QWidget):
             if not started: path.moveTo(pt); started = True
             else: path.lineTo(pt)
         qp.setPen(QtGui.QPen(col, w)); qp.setBrush(QtCore.Qt.NoBrush); qp.drawPath(path)
-    def _pane_label(self, qp, y, text):
-        qp.setPen(QtGui.QPen(QtGui.QColor(GRID), 1)); qp.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(self.width() - 8, y))
-        qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QPointF(12, y + 10), text)
+    def _pane_label(self, qp, y, text, chips=()):
+        """Pane separator + title + coloured value chips (the latest reading of each line, in that line's colour)."""
+        qp.setPen(QtGui.QPen(QtGui.QColor("#14405c"), 1)); qp.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(self.width() - 8, y))
+        f = qp.font(); f.setPointSize(8); f.setBold(True); qp.setFont(f)
+        qp.setPen(QtGui.QColor(INK)); qp.drawText(QtCore.QPointF(12, y + 12), text)
+        x = 12 + QtGui.QFontMetricsF(f).horizontalAdvance(text) + 10
+        f.setBold(False); qp.setFont(f)
+        for label, col in chips:
+            qp.setPen(QtGui.QColor(col)); qp.drawText(QtCore.QPointF(x, y + 12), label)
+            x += QtGui.QFontMetricsF(f).horizontalAdvance(label) + 12
+        f.setPointSize(7); qp.setFont(f)
+    def _scale(self, qp, y, text, col=MUTED):
+        qp.setPen(QtGui.QColor(col)); R = self._plot_lr()[1]
+        qp.drawText(QtCore.QRectF(R + 3, y - 6, 60, 12), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, text)
+    @staticmethod
+    def _short(v):
+        a = abs(v)
+        for d, u in ((1e12, "T"), (1e9, "G"), (1e6, "M"), (1e3, "k")):
+            if a >= d: return f"{v / d:.1f}{u}"
+        return f"{v:.0f}" if a >= 10 else f"{v:.2f}"
     def _time_axis(self, qp, x0, x1, xof, y):
         span = max(1, x1 - x0); L, R = self._plot_lr()
         # the label step follows the PIXELS: the coarsest step that keeps ≥ 64 px between labels
@@ -295,6 +346,10 @@ class ChartDesk(QtWidgets.QWidget):
             b.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
             b.customContextMenuRequested.connect(lambda pos, n=name, b=b: self._study_menu(n, b))
             strip.addWidget(b); self.study_btns[name] = b
+        big = QtWidgets.QToolButton(); big.setText("⤢"); big.setToolTip("open the chart in its own large window (stays in sync)")
+        big.setStyleSheet("QToolButton{border:1px solid #14405c;border-radius:4px;padding:1px 6px;color:#00BFFF}")
+        big.clicked.connect(self.pop_out); strip.addWidget(big)
+        self._bigs = []
         v.addLayout(strip); v.addWidget(self.stack, 1)
         self._restore_studies()
     # ── pages & series ──
@@ -326,7 +381,22 @@ class ChartDesk(QtWidgets.QWidget):
     def set_series(self, key, s, notice=""):
         if key not in self.series: return
         self.series[key]["data"] = s
-        if getattr(self, "_current", None) == key and self.stack.currentWidget() is self.canvas: self.canvas.set_series(s, notice)
+        if getattr(self, "_current", None) == key and self.stack.currentWidget() is self.canvas:
+            self.canvas.set_series(s, notice)
+            for c in self._live_bigs(): c.set_series(s, notice)
+    def _live_bigs(self):
+        self._bigs = [c for c in self._bigs if c is not None and c.isVisible()]
+        return self._bigs
+    def pop_out(self):
+        """The same chart, large: its own window with every pane, kept in sync with the desk (series + studies)."""
+        w = QtWidgets.QWidget(None, QtCore.Qt.Window); w.setWindowTitle("📈 ₿ANKON chart desk — " + (self.series.get(getattr(self, "_current", ""), {}).get("label") or "chart"))
+        w.resize(1180, 760); lay = QtWidgets.QVBoxLayout(w); lay.setContentsMargins(4, 4, 4, 4)
+        c = DeskCanvas(); c.on = dict(self.canvas.on); c.params = dict(self.canvas.params)
+        c.set_series(self.canvas.series, self.canvas.notice); lay.addWidget(c)
+        hint = QtWidgets.QLabel("wheel = zoom in time · drag = pan · double-click = whole span · studies follow the desk's buttons")
+        hint.setStyleSheet("color:#5a6b7b;font-size:10px"); lay.addWidget(hint)
+        w.setAttribute(QtCore.Qt.WA_DeleteOnClose); w.destroyed.connect(lambda *_: self._bigs.remove(c) if c in self._bigs else None)
+        self._bigs.append(c); w.show()
     def refresh(self, key=None):
         key = key or getattr(self, "_current", None)
         if key in self.series: self.series[key]["data"] = None; self.request.emit(key, self.params(key))
@@ -366,6 +436,7 @@ class ChartDesk(QtWidgets.QWidget):
     # ── studies ──
     def _study_toggled(self, name, on):
         self.canvas.set_study(name, on=on)
+        for c in self._live_bigs(): c.set_study(name, on=on)
         if self._st: self._st.setValue(f"desk/study/{name}", "true" if on else "false")
     def _study_menu(self, name, btn):
         label, choices, default = STUDIES[name]
@@ -373,6 +444,7 @@ class ChartDesk(QtWidgets.QWidget):
                      lambda v: self._study_set(name, v))
     def _study_set(self, name, v):
         self.canvas.set_study(name, on=True, param=v); self.study_btns[name].setChecked(True)
+        for c in self._live_bigs(): c.set_study(name, on=True, param=v)
         if self._st: self._st.setValue(f"desk/param/{name}", repr(v))
     def _restore_studies(self):
         for name in STUDIES:

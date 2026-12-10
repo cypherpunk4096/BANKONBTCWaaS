@@ -241,3 +241,11 @@ Tab-by-tab, the current shipped behaviour:
   the digits as they are, never rounded — anything past the 18th is cut and flagged) · **truncate**. Flags amounts that are not a whole
   number of satoshis (below on-chain resolution). `services/precision.convert()` is the API; `python3 -m services.precision`
   self-tests it. The shared 18-dp core (`dec18`, `pct18`) now rounds **half up** at the 18th decimal too.
+
+- **Chart desk — readable lower panes (2026-12-10).** VOLUME, MACD and RSI each have their own header with the latest
+  values in their line colours, a right-hand scale and more height (each ≥ 64 px; the price never below a third).
+  **Volume**: bars green when the price closed up, red when down; the latest value scaled (k/M/G/T) and *now × avg*.
+  **MACD**: MACD (blue, thicker), signal (orange), histogram (green/red) with ± scale and zero line, and the crossover
+  named — *bullish — MACD above signal* / *bearish — below*. **RSI**: shaded overbought (≥ 70, red) and oversold
+  (≤ 30, green) zones, 30 · 50 · 70 scale, the latest value and its zone named. **⤢** opens the whole desk in a large
+  window that follows the desk's series and study buttons.
