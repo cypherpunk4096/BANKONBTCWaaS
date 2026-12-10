@@ -365,6 +365,9 @@ class TwoRowTabs(QtWidgets.QTabWidget):
         self.tabBar().hide()                                # the native row is replaced, not removed
         self._syncing = False; self._restored = False
         self.on_price_drop = None                           # (page, pos|None) ← the 🪙 chip dropped here
+        self.on_tab_gesture = None                          # (page) ← double-click or press-and-hold on a tab name
+        self._tab_hold = QtCore.QTimer(self); self._tab_hold.setSingleShot(True); self._tab_hold.setInterval(550)
+        self._tab_hold.timeout.connect(self._tab_hold_fire); self._hold_page = None; self._hold_pos = None
         self.setAcceptDrops(True)
         self.rows = QtWidgets.QWidget(); rl = QtWidgets.QVBoxLayout(self.rows)
         rl.setContentsMargins(0, 0, 0, 0); rl.setSpacing(0)
@@ -378,6 +381,7 @@ class TwoRowTabs(QtWidgets.QTabWidget):
             b.currentChanged.connect(lambda i, b=b: self._bar_picked(b, i))
             b.tabMoved.connect(self._save)
             b.setAcceptDrops(True); b.installEventFilter(self)   # drop the 🪙 chip on a tab NAME
+            b.tabBarDoubleClicked.connect(lambda i, b=b: self.on_tab_gesture and i >= 0 and self.on_tab_gesture(b.tabData(i)))
             rl.addWidget(b); self.bars[key] = b
         self.currentChanged.connect(self._sync)
     # ---- 🪙 price-chip drops: on the current page, or on a tab name in either row --------------
@@ -389,8 +393,19 @@ class TwoRowTabs(QtWidgets.QTabWidget):
         if ev.mimeData().hasFormat(PRICE_MIME) and self.on_price_drop and self.currentWidget() is not None:
             page = self.currentWidget()
             self.on_price_drop(page, page.mapFrom(self, ev.position().toPoint())); ev.acceptProposedAction()
+    def _tab_hold_fire(self):
+        if self._hold_page is not None and self.on_tab_gesture: self.on_tab_gesture(self._hold_page)
+        self._hold_page = None
     def eventFilter(self, obj, ev):
         if obj in self.bars.values():
+            t = ev.type()                                    # press-and-HOLD on a tab name (a move = reorder drag, cancels)
+            if t == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
+                i = obj.tabAt(ev.position().toPoint())
+                if i >= 0: self._hold_page = obj.tabData(i); self._hold_pos = ev.position(); self._tab_hold.start()
+            elif t == QtCore.QEvent.MouseMove and self._hold_pos is not None and (ev.position() - self._hold_pos).manhattanLength() > 6:
+                self._tab_hold.stop(); self._hold_page = None
+            elif t == QtCore.QEvent.MouseButtonRelease:
+                self._tab_hold.stop(); self._hold_pos = None
             if ev.type() in (QtCore.QEvent.DragEnter, QtCore.QEvent.DragMove) and ev.mimeData().hasFormat(PRICE_MIME):
                 ev.acceptProposedAction(); return True
             if ev.type() == QtCore.QEvent.Drop and ev.mimeData().hasFormat(PRICE_MIME):
@@ -1502,6 +1517,31 @@ class OverviewTab(QtWidgets.QWidget):
                  lambda e: self.logmsg.setText(f"✗ export failed: {e}"))
 
 
+class DockPanel(QtWidgets.QFrame):
+    """A tab's page shown inside another tab. ⤴ / double-click / press-and-hold on the header = back to its own tab."""
+    def __init__(self, title, page, on_undock):
+        super().__init__(); self.page = page; self._undock = on_undock
+        self.setObjectName("dockpanel"); self.setStyleSheet("#dockpanel{border:1px solid #F7931A;border-radius:6px;background:#070d14}")
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(6, 4, 6, 6); v.setSpacing(4)
+        self.head = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(self.head); h.setContentsMargins(2, 0, 0, 0)
+        t = QtWidgets.QLabel(f"<b style='color:#F7931A'>{title}</b> <span style='color:#5a6b7b'>— docked · double-click or hold the header to send it back to its tab</span>")
+        h.addWidget(t, 1)
+        b = QtWidgets.QToolButton(); b.setText("⤴ to its tab"); b.setToolTip("close this panel back into its own tab in the menu bar")
+        b.setStyleSheet("QToolButton{border:1px solid #2e6a8f;border-radius:4px;padding:1px 7px;color:#c9d4e0} QToolButton:hover{background:#14202e}")
+        b.clicked.connect(lambda: self._undock()); h.addWidget(b)
+        self.head.setCursor(QtCore.Qt.OpenHandCursor); self.head.installEventFilter(self)
+        v.addWidget(self.head); v.addWidget(page, 1); page.show()
+        self._hold = QtCore.QTimer(self); self._hold.setSingleShot(True); self._hold.setInterval(550); self._hold.timeout.connect(lambda: self._undock())
+        self._press = None
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QtCore.QEvent.MouseButtonDblClick: self._hold.stop(); self._undock(); return True
+        if t == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton: self._press = ev.position(); self._hold.start(); return True
+        if t == QtCore.QEvent.MouseMove and self._press is not None and (ev.position() - self._press).manhattanLength() > 6: self._hold.stop()
+        if t == QtCore.QEvent.MouseButtonRelease: self._hold.stop(); self._press = None
+        return super().eventFilter(obj, ev)
+
+
 class NodeTab(QtWidgets.QWidget):
     def __init__(self):
         super().__init__(); v = QtWidgets.QVBoxLayout(self)
@@ -1520,9 +1560,12 @@ class NodeTab(QtWidgets.QWidget):
         self.log.setStyleSheet("font-family:monospace;font-size:12px;background:#010409;color:#d6e3ef;"
                                "border:2px solid #F7931A;border-radius:6px;padding:5px;"
                                "selection-background-color:#00BFFF;selection-color:#001018;")
+        # the wide space right of the status column is a DOCK SLOT — the Mempool panel lives here when docked
+        upper = QtWidgets.QWidget(); uh = QtWidgets.QHBoxLayout(upper); uh.setContentsMargins(0, 0, 0, 0); uh.setSpacing(10)
+        uh.addWidget(top, 0); self.dock = QtWidgets.QVBoxLayout(); self.dock.setContentsMargins(0, 0, 0, 0); uh.addLayout(self.dock, 1)
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         split.setHandleWidth(6); split.setChildrenCollapsible(False)
-        split.addWidget(top); split.addWidget(self.log)
+        split.addWidget(upper); split.addWidget(self.log)
         split.setStretchFactor(0, 0); split.setStretchFactor(1, 1); split.setSizes([180, 420])
         v.addWidget(split)
     def refresh(self):
@@ -3964,6 +4007,7 @@ class OracleTab(QtWidgets.QWidget):
             "network speed — tip vs headers", "connections in / out", "per peer ↓ / ↑ — by direction",
             "block data — by direction", "efficiency — in vs out", "optimal in : out",
             "fastest to a new block", "block → connected tip", "transactions / block · per s", "settings compared (Console, 48 h)",
+            "₿ price — on the hour", "hourly change · 24 h range", "hourly volatility",
             "genesis", "time since last update"])
         self._pprev = {}; self._ptime = None; self._tip_hist = []        # per-peer byte deltas · tip progress
         self.f = self.diag.f                                               # statistical area (same fill API)
@@ -3976,6 +4020,13 @@ class OracleTab(QtWidgets.QWidget):
         mid.splitterMoved.connect(lambda *_: QtCore.QSettings("BANKON", "bankon-qt")
                                   .setValue("oracle/midsplit", json.dumps(mid.sizes())))
         v.addWidget(mid, 1)
+        # 🌍 GEOmap.oracle — the Geo Map's network science (concentration · eclipse risk · latency vs distance) as an
+        # OPTION inside the oracle. It reads the Geo Map's live peers; it opens no connection of its own (no price, no web).
+        self.geo_chk = QtWidgets.QCheckBox("🌍 GEOmap.oracle — network science from the Geo Map")
+        self.geo_chk.setChecked(QtCore.QSettings("BANKON", "bankon-qt").value("oracle/geo", "false") == "true")
+        self.geo_chk.toggled.connect(self._geo_oracle); v.addWidget(self.geo_chk)
+        self.geo_box = QtWidgets.QVBoxLayout(); v.addLayout(self.geo_box); self._geo_w = None
+        QtCore.QTimer.singleShot(0, lambda: self._geo_oracle(self.geo_chk.isChecked()))
         outer.addWidget(frame, 1)
         # QUADRANTS: with the frame's mesh|stats split above, the two panels below complete a
         # 2×2 oracle — Q1 mesh · Q2 statistics · Q3 🔬 block science (current running block,
@@ -4068,6 +4119,8 @@ class OracleTab(QtWidgets.QWidget):
         spawn("getblockchaininfo", self._fill_speed, timeout=20)            # tip vs headers · connect rate
         spawn_fn(lambda: fetch_json("/api/blockrace?n=24"), self._fill_race)    # who announces first · connect time
         spawn_fn(lambda: fetch_json("/api/peerratio?hours=48"), self._fill_ratio)
+        self._fill_price_hourly()
+        if getattr(self, "_geo_w", None) is not None and hasattr(self._geo_w, "refresh_data"): self._geo_w.refresh_data()
         spawn_fn(self._gather_xcheck, self._fill_xcheck)           # anti-clockblock sweep
         self.science.refresh()                                     # Q3: re-measure the running block
     # ---- anti-clockblock: multi-source · multi-node · history cross-verification ----
@@ -4374,6 +4427,38 @@ class OracleTab(QtWidgets.QWidget):
         lab.setToolTip("headers − blocks from getblockchaininfo: blocks the network has announced that this node has not "
                        "connected yet. The connect rate is measured from this node's own tip over the last hour. When "
                        "blocks are already downloaded but connect slowly, the limit is validation (disk / CPU), not peers.")
+    def _geo_oracle(self, on):
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("oracle/geo", "true" if on else "false")
+        if self._geo_w is not None:
+            self.geo_box.removeWidget(self._geo_w); self._geo_w.deleteLater(); self._geo_w = None
+        if not on: return
+        geo = getattr(self.window(), "geo", None)
+        if geo is None:
+            self._geo_w = QtWidgets.QLabel("🌍 turn the Geo Map on (toolbar) — the GEOmap.oracle reads its peers and geolocation")
+            self._geo_w.setStyleSheet("color:#8aa0b4"); self.geo_box.addWidget(self._geo_w); return
+        from geomap import AdvancedGeoWidget
+        self._geo_w = AdvancedGeoWidget(geo._my_latlon, lambda: geo._peers); self._geo_w.setMinimumHeight(220)
+        self.geo_box.addWidget(self._geo_w); self._geo_w.refresh_data()
+    def _fill_price_hourly(self):
+        """₿ price measured ON THE HOUR — from the shell's one PriceFeed (no fetch here; the oracle stays offline)."""
+        feed = getattr(self.window(), "price", None)
+        if feed is None or not feed.enabled or len(feed.series) < 2:
+            for k in ("₿ price — on the hour", "hourly change · 24 h range", "hourly volatility"):
+                self.f[k].setText("🪙 off — turn the toolbar chip on (public CoinGecko data, hourly)" if (feed is None or not feed.enabled) else "collecting hourly marks…")
+            return
+        sci = DISPLAY["mode"] == "scientific"; ser = feed.series[-25:]
+        last_t, last_v = ser[-1]; prev_v = ser[-2][1]
+        P = (lambda v: dec18(v, 1, "USD")) if sci else (lambda v: f"${v:,.2f}")
+        self.f["₿ price — on the hour"].setText(f"{P(last_v)}  at {time.strftime('%H:00 UTC', time.gmtime(last_t))}  ·  {len(ser)} hourly marks")
+        ch = (Decimal(str(last_v)) - Decimal(str(prev_v))) / Decimal(str(prev_v)) * 100
+        vals = [v for _, v in ser]
+        self.f["hourly change · 24 h range"].setText(
+            (f"{ch.quantize(Decimal(10) ** -18):+f} %" if sci else f"{float(ch):+.2f} %") + f" last hour  ·  24 h low {P(min(vals))} · high {P(max(vals))}")
+        rets = [(Decimal(str(b)) - Decimal(str(a))) / Decimal(str(a)) for (_, a), (_, b) in zip(ser, ser[1:])]
+        if len(rets) >= 2:
+            m = sum(rets) / len(rets); var = sum((r - m) ** 2 for r in rets) / (len(rets) - 1); sd = var.sqrt() * 100
+            self.f["hourly volatility"].setText((f"{sd.quantize(Decimal(10) ** -18)} %" if sci else f"{float(sd):.3f} %")
+                                                + f" σ of hourly returns over {len(rets)} hours")
     def _fill_race(self, d):
         if not d or not d.get("ok"): return
         sm, L = d.get("summary") or {}, d.get("leaders") or []
@@ -7453,6 +7538,7 @@ class Main(QtWidgets.QMainWindow):
         self.price = PriceFeed(self, QtCore.QSettings("BANKON", "bankon-qt"))
         self._price_cards = {}                                # tab name → PriceCard pinned on that page
         self.tabs.on_price_drop = self._pin_price
+        self.tabs.on_tab_gesture = self._tab_gesture
         self.price.updated.connect(self._price_cards_update); self.price.failed.connect(self._price_cards_error)
         bar = self.addToolBar("main")
         # ☰ the single tab point — every view in one accordioned menu (navmenu.py, a module; web twin: shared/navmenu.js)
@@ -7560,6 +7646,8 @@ class Main(QtWidgets.QMainWindow):
         # Geo Map tab is PERSISTED (default ON) — restored last, once the whole toolbar
         # exists, so the insert's currentChanged→do_refresh finds every widget it touches
         QtCore.QTimer.singleShot(0, self._restore_price_cards)   # pinned 🪙 cards come back where they were
+        if QtCore.QSettings("BANKON", "bankon-qt").value("mempool/docked", "true") == "true":
+            QtCore.QTimer.singleShot(0, lambda: (self.dock_mempool(), self.tabs.setCurrentIndex(0)))   # Mempool lives in the Node tab
         if QtCore.QSettings("BANKON", "bankon-qt").value("tabs/geomap", "true") == "true":
             self.geo_chk.setChecked(True)              # builds + inserts the Geo Map tab now…
             self.tabs.setCurrentIndex(0)               # …while the session still opens on Overview
@@ -7744,6 +7832,9 @@ class Main(QtWidgets.QMainWindow):
         # central refresh — drives every tab from the timer/button and stamps the time
         try: self.current().refresh()
         except Exception: pass
+        if getattr(self, "_mp_panel", None) is not None and self.current() is self.node:   # docked Mempool rides the Node tab
+            try: self.mp.refresh()
+            except Exception: pass
         rate = self.rate.currentText()
         self.refresh_lbl.setText("  ↻ " + QtCore.QTime.currentTime().toString("HH:mm:ss") + f" · every {rate}")
     def apply_rate(self):
@@ -7904,6 +7995,25 @@ class Main(QtWidgets.QMainWindow):
         for w in (amt,): w.textChanged.connect(calc)
         for w in (fu, tu): w.currentIndexChanged.connect(calc)
         dp.valueChanged.connect(calc); rnd.currentIndexChanged.connect(calc); calc(); d.show()
+    # ── ⛽ Mempool docks into the Node tab's free space and closes back into its own tab ──
+    def _tab_gesture(self, page):
+        if page is self.mp: self.dock_mempool()
+    def dock_mempool(self):
+        if getattr(self, "_mp_panel", None) is not None: self.tabs.setCurrentWidget(self.node); return
+        i = self.tabs.indexOf(self.mp)
+        if i >= 0: self._mp_tabpos = i; self.tabs.removeTab(i)
+        self._mp_panel = DockPanel("⛽ Mempool", self.mp, self.undock_mempool); self.node.dock.addWidget(self._mp_panel)
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("mempool/docked", "true")
+        self.tabs.setCurrentWidget(self.node); self.mp.refresh()
+        self.statusBar().showMessage("⛽ Mempool docked in the Node tab — ⤴, double-click or hold its header to send it back", 6000)
+    def undock_mempool(self):
+        pnl = getattr(self, "_mp_panel", None)
+        if pnl is None: return
+        self._mp_panel = None; self.node.dock.removeWidget(pnl); self.mp.setParent(None); pnl.deleteLater()
+        j = min(getattr(self, "_mp_tabpos", self.tabs.indexOf(self.blk)), self.tabs.count())
+        self.tabs.insertTab(j, self.mp, "Mempool"); self.tabs.setCurrentWidget(self.mp)
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("mempool/docked", "false")
+        self.statusBar().showMessage("⛽ Mempool back in its tab — double-click or hold its tab name to dock it in the Node tab", 6000)
     def _show_peer_on_map(self, addr):
         self.tabs.setCurrentWidget(self.map)
         self.map.select_addr(addr)

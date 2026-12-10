@@ -273,3 +273,12 @@ Tab-by-tab, the current shipped behaviour:
   ns). The Console's `/api/system` `core` does the same with BigInt maths (`cpuPct18`, `hostPct18`, `cpu_ns`, `wall_ns`).
 - **Price isolation from the Geo Map** — `pricecard.py` loads the price client only inside a fetch, so importing it for
   the 🪙 card's drawing (as the Geo Map does) never loads network code; the only fetcher is the shell's one PriceFeed.
+- **⛽ Mempool docks into the Node tab (default)** — the wide space right of the node's status and controls holds a framed
+  Mempool panel (all eight readings, refreshed with the Node tab). **⤴ to its tab**, a double-click or a press-and-hold on
+  the panel's header closes it back into its own Mempool tab in the menu bar; a double-click or press-and-hold on the
+  Mempool tab name docks it again (a drag still reorders — moving the mouse cancels the hold). Remembered
+  (`mempool/docked`). The mechanism is generic (`DockPanel`, `TwoRowTabs.on_tab_gesture`).
+- **₿TC.oracle — ₿ price on the hour** — the last hourly mark, the change over the last hour, the 24 h low / high and the
+  σ of hourly returns (18 decimals in Σ scientific), read from the shell's one PriceFeed: the oracle opens no connection.
+- **🌍 GEOmap.oracle (option in the ₿TC.oracle)** — the Geo Map's 🔬 network science (country / ASN concentration and
+  eclipse-risk verdicts, latency vs distance) embedded under the oracle, reading the Geo Map's live peers; off by default.
