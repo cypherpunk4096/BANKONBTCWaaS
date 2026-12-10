@@ -114,6 +114,15 @@ class DeskCanvas(QtWidgets.QWidget):
         self.on = {k: False for k in STUDIES}; self.params = {k: v[2] for k, v in STUDIES.items()}
         self.on["volume"] = True; self.studies_allowed = True
         self._x0 = self._x1 = None; self._hover = None; self._drag = None
+        # PEEK ZOOM: press-and-hold or two fingers zoom in around the point; a fraction of a second after release the
+        # view springs back (animated) to the default — a look, not a commitment. The mouse wheel still zooms for keeps.
+        self._peek = False; self._peek_x = None; self._peek_from = None
+        self._hold_t = QtCore.QTimer(self); self._hold_t.setSingleShot(True); self._hold_t.setInterval(380); self._hold_t.timeout.connect(self._hold_start)
+        self._grow_t = QtCore.QTimer(self); self._grow_t.setInterval(30); self._grow_t.timeout.connect(lambda: self._zoom_at(0.955, self._peek_x))
+        self._back_t = QtCore.QTimer(self); self._back_t.setSingleShot(True); self._back_t.setInterval(260); self._back_t.timeout.connect(self._spring_back)
+        self._anim = QtCore.QVariantAnimation(self); self._anim.setDuration(240); self._anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(self._anim_step); self._anim.finished.connect(self._anim_done)
+        self.grabGesture(QtCore.Qt.PinchGesture)
         self._cache_key = None; self._st = {}
     # ── data / view ──
     def set_series(self, s, notice=""):
@@ -150,27 +159,72 @@ class DeskCanvas(QtWidgets.QWidget):
         if self._x0 is None: return ts[0], (ts[-1] + 5 * step) if ts[-1] > ts[0] else ts[0] + 1   # right offset: 5 bars
         return self._x0, self._x1
     # ── interaction: wheel = zoom in time around the cursor · drag = pan · dbl-click = reset ──
-    def wheelEvent(self, e):
-        if not self.series or len(self.series.points) < 3: return
+    def _zoom_at(self, f, px):
+        """Zoom the time span by factor f (< 1 = in) keeping the time under pixel px where it is."""
+        if not self.series or len(self.series.points) < 3 or px is None: return
         x0, x1 = self._span(); L, R = self._plot_lr()
-        fx = min(1.0, max(0.0, (e.position().x() - L) / max(1, R - L)))
-        f = 0.8 if e.angleDelta().y() > 0 else 1.25
+        fx = min(1.0, max(0.0, (px - L) / max(1, R - L)))
         span = (x1 - x0) * f; ts = self.series.times(); full = ts[-1] - ts[0]
         span = max(min(full, span), (full / max(2, len(ts))) * 8)
         cx = x0 + (x1 - x0) * fx
         nx0 = max(ts[0], cx - span * fx); nx1 = min(ts[-1], nx0 + span); nx0 = max(ts[0], nx1 - span)
         self._x0, self._x1 = nx0, nx1; self.update()
+    def _peek_begin(self, px):
+        self._back_t.stop(); self._anim.stop()
+        if not self._peek: self._peek = True; self._peek_from = (self._x0, self._x1)
+        self._peek_x = px
+    def _peek_end(self):
+        self._grow_t.stop()
+        if self._peek: self._back_t.start()                          # a fraction of a second, then spring back
+    def _spring_back(self):
+        if not self.series: return
+        a = self._span()
+        self._x0 = self._x1 = None; b = self._span()                   # the default view: whole span + right offset
+        self._x0, self._x1 = a
+        self._anim.stop(); self._anim.setStartValue(QtCore.QPointF(*a)); self._anim.setEndValue(QtCore.QPointF(*b)); self._anim.start()
+    def _anim_step(self, v):
+        self._x0, self._x1 = v.x(), v.y(); self.update()
+    def _anim_done(self):
+        self._x0 = self._x1 = None; self._peek = False; self.update()
+    def _hold_start(self):
+        if self._drag is not None and not self._drag_moved:
+            self._peek_begin(self._drag[0]); self._drag = None; self._grow_t.start(); self.setCursor(QtCore.Qt.SizeHorCursor)
+    def event(self, e):
+        if e.type() == QtCore.QEvent.Gesture:                        # PINCH: two fingers spread/close = zoom; lift = spring back
+            g = e.gesture(QtCore.Qt.PinchGesture)
+            if g is not None:
+                if g.state() == QtCore.Qt.GestureStarted: self._peek_begin(self.mapFromGlobal(g.centerPoint().toPoint()).x())
+                if g.changeFlags() & QtWidgets.QPinchGesture.ScaleFactorChanged and g.scaleFactor() > 0:
+                    self._zoom_at(1.0 / g.scaleFactor(), self._peek_x)
+                if g.state() in (QtCore.Qt.GestureFinished, QtCore.Qt.GestureCanceled): self._peek_end()
+                return True
+        return super().event(e)
+    def wheelEvent(self, e):
+        if not self.series or len(self.series.points) < 3: return
+        if e.phase() != QtCore.Qt.NoScrollPhase:                     # TWO-FINGER touchpad: a peek, springs back on lift
+            if e.phase() in (QtCore.Qt.ScrollBegin, QtCore.Qt.ScrollUpdate, QtCore.Qt.ScrollMomentum):
+                self._peek_begin(e.position().x())
+                dy = e.pixelDelta().y() or e.angleDelta().y() / 8
+                if dy: self._zoom_at(max(0.85, min(1.18, 1.0 - dy / 240.0)), e.position().x())
+            if e.phase() == QtCore.Qt.ScrollEnd: self._peek_end()
+            return
+        self._back_t.stop(); self._anim.stop(); self._peek = False      # a MOUSE wheel zooms for keeps (TradingView behaviour)
+        self._zoom_at(0.8 if e.angleDelta().y() > 0 else 1.25, e.position().x())
     def mousePressEvent(self, e):
-        if e.button() == QtCore.Qt.LeftButton: self._drag = (e.position().x(), self._span())
+        if e.button() == QtCore.Qt.LeftButton:
+            self._drag = (e.position().x(), self._span()); self._drag_moved = False; self._hold_t.start()   # hold → peek zoom
     def mouseReleaseEvent(self, e):
-        self._drag = None
+        self._hold_t.stop(); self._drag = None; self.setCursor(QtCore.Qt.ArrowCursor)
+        self._peek_end()
     def mouseDoubleClickEvent(self, e):
         self._x0 = self._x1 = None; self.update()
     def leaveEvent(self, e):
         self._hover = None; self.update()
     def mouseMoveEvent(self, e):
         if not self.series: return
-        if self._drag is not None:
+        if self._drag is not None and abs(e.position().x() - self._drag[0]) > 4:
+            self._drag_moved = True; self._hold_t.stop()               # a drag pans; it is not a hold
+        if self._drag is not None and self._drag_moved:
             L, R = self._plot_lr(); x0, x1 = self._drag[1]
             dt = -(e.position().x() - self._drag[0]) / max(1, R - L) * (x1 - x0)
             ts = self.series.times(); span = x1 - x0
@@ -195,12 +249,27 @@ class DeskCanvas(QtWidgets.QWidget):
         return panes
     # ── paint ──
     def paintEvent(self, e):
-        qp = QtGui.QPainter(self); qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        """Two layers (like lightweight-charts' panes + crosshair layer): the chart is rendered once into a cached pixmap,
+        keyed on everything it depends on; mouse moves repaint only the crosshair and legend over it."""
+        key = (id(self.series), len(self.series.points) if self.series else 0, self._x0, self._x1, self.width(), self.height(),
+               self.studies_allowed, tuple(sorted(self.on.items())), tuple(sorted((k, str(v)) for k, v in self.params.items())), self.notice)
+        if getattr(self, "_layer_key", None) != key or getattr(self, "_layer", None) is None:
+            dpr = self.devicePixelRatioF(); px = QtGui.QPixmap(int(self.width() * dpr), int(self.height() * dpr)); px.setDevicePixelRatio(dpr)
+            px.fill(QtCore.Qt.transparent); hov, self._hover = self._hover, None
+            q = QtGui.QPainter(px); self._paint(q, overlay=False); q.end(); self._hover = hov
+            self._layer, self._layer_key = px, key
+        qp = QtGui.QPainter(self); qp.drawPixmap(0, 0, self._layer)
+        if self._hover is not None and self.series and len(self.series.points) >= 2: self._paint(qp, overlay=True)
+        qp.end()
+    def _paint(self, qp, overlay=False):
+        qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        if overlay:                                                   # the overlay pass draws only what follows the cursor
+            self._overlay(qp); return
         qp.fillRect(self.rect(), QtGui.QColor(SURFACE))
         qp.setPen(QtGui.QPen(QtGui.QColor("#14405c"), 1)); qp.drawRoundedRect(QtCore.QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 4, 4)
         s = self.series
         if not s or len(s.points) < 2:
-            qp.setPen(QtGui.QColor(MUTED)); qp.drawText(self.rect(), QtCore.Qt.AlignCenter, self.notice or "no data yet"); qp.end(); return
+            qp.setPen(QtGui.QColor(MUTED)); qp.drawText(self.rect(), QtCore.Qt.AlignCenter, self.notice or "no data yet"); return
         L, R = self._plot_lr(); x0, x1 = self._span(); st = self._studies()
         ts = s.times(); i0 = max(0, next((i for i, t in enumerate(ts) if t >= x0), 0) - 1); i1 = min(len(ts), next((i for i, t in enumerate(ts) if t > x1), len(ts)) + 1)
         xof = lambda t: L + (t - x0) / max(1, x1 - x0) * (R - L)
@@ -259,15 +328,12 @@ class DeskCanvas(QtWidgets.QWidget):
         else:
             closes = s.closes(); grad = QtGui.QLinearGradient(0, py, 0, py + ph)
             grad.setColorAt(0, QtGui.QColor(247, 147, 26, 70)); grad.setColorAt(1, QtGui.QColor(247, 147, 26, 0))
-            area = QtGui.QPainterPath(); first = None
-            for i in range(i0, min(i1, len(closes))):
-                if closes[i] is None: continue
-                pt = QtCore.QPointF(xof(ts[i]), yof(closes[i]))
-                if first is None: area.moveTo(pt.x(), py + ph); area.lineTo(pt); first = pt
-                else: area.lineTo(pt)
-            if first is not None:
-                area.lineTo(area.currentPosition().x(), py + ph); area.closeSubpath()
-                qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QBrush(grad)); qp.drawPath(area)          # TradingView-style area fill
+            pts = self._decimate([QtCore.QPointF(xof(ts[i]), yof(closes[i])) for i in range(i0, min(i1, len(closes))) if closes[i] is not None])
+            if len(pts) > 1:
+                poly = QtGui.QPolygonF([QtCore.QPointF(pts[0].x(), py + ph)] + pts + [QtCore.QPointF(pts[-1].x(), py + ph)])
+                qp.setRenderHint(QtGui.QPainter.Antialiasing, False)
+                qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QBrush(grad)); qp.drawPolygon(poly)        # TradingView-style area fill
+                qp.setRenderHint(QtGui.QPainter.Antialiasing, True)
             self._line(qp, ts, closes, i0, i1, xof, yof, QtGui.QColor(ORANGE), 2.0)
         # LAST-VALUE line + axis label (series-last-price-animation / price-axis-view): dashed, coloured by direction
         lastc = s.closes()[-1]; prevc = s.closes()[-2] if len(s.points) > 1 else lastc
@@ -340,7 +406,7 @@ class DeskCanvas(QtWidgets.QWidget):
                 qp.setPen(QtGui.QPen(QtGui.QColor(col), 1, QtCore.Qt.DashLine if lvl != 50 else QtCore.Qt.SolidLine)); qp.drawLine(QtCore.QPointF(L, ryof(lvl)), QtCore.QPointF(R, ryof(lvl)))
                 self._scale(qp, ryof(lvl), str(lvl), col if lvl != 50 else MUTED)
             self._line(qp, ts, r, i0, i1, xof, ryof, QtGui.QColor("#B794FF"), 1.8)
-        if self._hover is None or not (L <= self._hover <= R):           # LEGEND at rest: the latest values, always visible
+        if True:                                                      # LEGEND at rest (cached layer): the latest values, always visible
             p = s.points[-1]; prev = s.points[-2][-1] if len(s.points) > 1 else None
             f = qp.font(); f.setPointSize(8); qp.setFont(f); fm = QtGui.QFontMetricsF(f); lx = L + 6
             if s.kind == "candles":
@@ -354,6 +420,12 @@ class DeskCanvas(QtWidgets.QWidget):
             qp.drawRect(QtCore.QRectF(lx - 4, 6, sum(fm.horizontalAdvance(t) + 10 for t, _ in items) + 4, fm.height() + 4))
             for t, col in items:
                 qp.setPen(QtGui.QColor(col or colv)); qp.drawText(QtCore.QPointF(lx, 8 + fm.ascent()), t); lx += fm.horizontalAdvance(t) + 10
+    def _overlay(self, qp):
+        s = self.series; L, R = self._plot_lr(); x0, x1 = self._span(); st = self._studies(); ts = s.times()
+        xof = lambda t: L + (t - x0) / max(1, x1 - x0) * (R - L)
+        f = qp.font(); f.setPointSize(7); qp.setFont(f)
+        if self._hover is not None and L <= self._hover <= R:          # cover the resting legend with the hover legend
+            qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(SURFACE)); qp.drawRect(QtCore.QRectF(L, 4, R - L, 34))
         # CROSSHAIR — lightweight-charts style: dashed vertical + horizontal lines, the price in a box on the price axis,
         # the time in a box on the time axis, and the bar's values in the top-left legend (not a floating card)
         if self._hover is not None and L <= self._hover <= R:
@@ -400,20 +472,44 @@ class DeskCanvas(QtWidgets.QWidget):
             if "rsi" in st and st["rsi"][i] is not None: extra.append(f"RSI {st['rsi'][i]:.1f}")
             if extra:
                 f.setPointSize(7); qp.setFont(f); qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QPointF(L + 6, 24 + fm.ascent()), "   ".join(extra))
-        qp.end()
+
     def _axis_label(self, qp, R, y, text, bg, fg="#ffffff"):
         f = qp.font(); fm = QtGui.QFontMetricsF(f); w = fm.horizontalAdvance(text) + 10; h = fm.height() + 3
         qp.setPen(QtCore.Qt.NoPen); qp.setBrush(bg); qp.drawRoundedRect(QtCore.QRectF(R + 1, y - h / 2, min(w, self.width() - R - 3), h), 2, 2)
         qp.setPen(QtGui.QColor(fg)); qp.drawText(QtCore.QRectF(R + 6, y - h / 2, w, h), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, text)
+    @staticmethod
+    def _decimate(pts):
+        """≤ 2 points per pixel column — the first, min, max and last of each column, in order — so a 10 000-point line
+        costs what the pixels can show (lightweight-charts draws at most what the bitmap can hold, too)."""
+        if len(pts) < 600: return pts
+        out = []; col = None; bucket = []
+        def flush():
+            if not bucket: return
+            if len(bucket) <= 2: out.extend(bucket); return
+            lo = min(bucket, key=lambda q: q.y()); hi = max(bucket, key=lambda q: q.y())
+            mid = sorted({id(q): q for q in (lo, hi)}.values(), key=lambda q: q.x())
+            out.append(bucket[0]); out.extend(m for m in mid if m is not bucket[0] and m is not bucket[-1]); out.append(bucket[-1])
+        for q in pts:
+            c = int(q.x())
+            if c != col: flush(); bucket = []; col = c
+            bucket.append(q)
+        flush(); return out
     def _line(self, qp, ts, ys, i0, i1, xof, yof, col, w):
-        path = QtGui.QPainterPath(); started = False
+        """Software-rendered speed: a 1 px COSMETIC antialiased pen is ~100× cheaper than a 2 px stroked one (measured:
+        1.8 ms vs 164 ms for 720 points). Lines meant to be bolder (w ≥ 1.5) are drawn twice, ½ px apart — a smooth
+        ~1.5 px line for ~4 ms."""
+        pen = QtGui.QPen(col, 1); pen.setCosmetic(True); qp.setPen(pen); qp.setBrush(QtCore.Qt.NoBrush)
+        passes = (0.0, 0.55) if w >= 1.5 else (0.0,)
+        seg = []
+        def flush():
+            if len(seg) > 1:
+                poly = self._decimate(seg)
+                for dy in passes: qp.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(q.x(), q.y() + dy) for q in poly]) if dy else QtGui.QPolygonF(poly))
         for i in range(i0, min(i1, len(ys))):
             v = ys[i]
-            if v is None: started = False; continue
-            pt = QtCore.QPointF(xof(ts[i]), yof(v))
-            if not started: path.moveTo(pt); started = True
-            else: path.lineTo(pt)
-        qp.setPen(QtGui.QPen(col, w)); qp.setBrush(QtCore.Qt.NoBrush); qp.drawPath(path)
+            if v is None: flush(); seg = []; continue
+            seg.append(QtCore.QPointF(xof(ts[i]), yof(v)))
+        flush()
     def _pane_label(self, qp, y, text, chips=()):
         """Pane separator + title + coloured value chips (the latest reading of each line, in that line's colour)."""
         qp.setPen(QtGui.QPen(QtGui.QColor("#14405c"), 1)); qp.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(self.width() - 8, y))

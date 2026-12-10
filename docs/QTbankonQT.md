@@ -282,3 +282,14 @@ Tab-by-tab, the current shipped behaviour:
   σ of hourly returns (18 decimals in Σ scientific), read from the shell's one PriceFeed: the oracle opens no connection.
 - **🌍 GEOmap.oracle (option in the ₿TC.oracle)** — the Geo Map's 🔬 network science (country / ASN concentration and
   eclipse-risk verdicts, latency vs distance) embedded under the oracle, reading the Geo Map's live peers; off by default.
+- **Chart desk — peek zoom (2026-12-10).** **Press and hold** zooms in steadily around the cursor; **two fingers** (touchpad
+  two-finger scroll, or a pinch) zoom too; a quarter of a second after release the view **springs back** to the default,
+  animated. The mouse wheel still zooms for keeps (TradingView behaviour); a press-and-drag still pans (moving cancels the
+  hold); double-click resets.
+- **Chart desk — speed on software rendering.** A paint took 1.34 s (two antialiased 2 px paths over 720 points), so every
+  crosshair move cost over a second of CPU and starved the app's timers. Now: lines are thinned to ≤ 2 points per pixel
+  column, drawn with a cosmetic 1 px antialiased pen (measured 1.8 ms vs 164 ms; bolder lines are two passes ½ px apart),
+  the area fill is a plain polygon, and the chart is a cached layer — the crosshair redraws only itself over it. A full
+  paint is ~0.19 s, a crosshair move a few ms.
+- **Time precision (right-click Σ).** Durations in seconds (default — sane actual), milliseconds or microseconds. Local
+  measurements are sub-second exact; log-derived times are whole seconds unless `bitcoin.conf` has `logtimemicros=1`.

@@ -1481,7 +1481,7 @@ class OverviewTab(QtWidgets.QWidget):
         elif race and race[-1].get("firstPeer") is not None:
             parts.append(f"first by peer {race[-1]['firstPeer']}" + (f" ({race[-1]['firstAddr']})" if race[-1].get("firstAddr") else ""))
         if race and race[-1].get("connect_s") is not None:
-            c = race[-1]["connect_s"]; parts.append(C(f"announce → tip {c:.0f} s", "#16C784" if c <= 15 else "#F7931A" if c <= 60 else "#f85149"))
+            c = race[-1]["connect_s"]; parts.append(C(f"announce → tip {fmt_secs(c)}", "#16C784" if c <= 15 else "#F7931A" if c <= 60 else "#f85149"))
         now = (self._diag_net.get("ratio") or {}).get("now") or {}
         if now: parts.append(f"peers {now.get('out', 0)} out · {now.get('in', 0)} in")
         if span: parts.append(f"tx ↓{rx_tx} ↑{tx_out} in {fmt_secs(span)} ({rx_tx / span * 60:.0f}/min in)")
@@ -3565,9 +3565,18 @@ def fmt_bits(mbps):
     if mbps is None: return "—"
     if DISPLAY["mode"] == "scientific": return f"{sci_int(int(round(mbps * 1e6)), 4)} bit/s"
     return f"{mbps:.1f} Mbit/s"
+# TIME PRECISION — three choices (right-click the Σ button): seconds (default — sane actual), milliseconds, microseconds.
+# Local measurements (monotonic clocks, ns CPU counters) carry sub-second precision; log-derived times are only as fine as
+# Core writes them — whole seconds unless bitcoin.conf has logtimemicros=1.
+TIME_DP = {0: "seconds — sane actual (default)", 3: "milliseconds — 0.001 s", 6: "microseconds — 0.000001 s"}
+DISPLAY.setdefault("time_dp", 0)
 def fmt_secs(sec):
     if sec is None: return "—"
-    return f"{int(sec):,} s" if DISPLAY["mode"] == "scientific" else human_dt(sec)
+    dp = int(DISPLAY.get("time_dp", 0) or 0)
+    if DISPLAY["mode"] == "scientific": return f"{sec:,.{dp}f} s" if dp else f"{int(sec):,} s"
+    if dp and abs(sec) < 60: return f"{sec:.{dp}f}s"
+    if dp and abs(sec) < 3600: return f"{int(sec)//60}m {sec % 60:.{dp}f}s"
+    return human_dt(sec)
 def fmt_temp(t):
     """°C from a float (millidegree-resolution sensor) — 1 dp actual, 3 dp scientific; ints stay ints."""
     if t is None: return "—"
@@ -7612,6 +7621,10 @@ class Main(QtWidgets.QMainWindow):
         DISPLAY["rate_unit"] = QtCore.QSettings("BANKON", "bankon-qt").value("display/rate_unit", "bytes-iec")
         self.fmt_btn.setChecked(DISPLAY["mode"] == "scientific"); self._fmt_label()
         self.fmt_btn.toggled.connect(self._fmt_toggle); bar.addWidget(self.fmt_btn)
+        DISPLAY["time_dp"] = int(QtCore.QSettings("BANKON", "bankon-qt").value("display/time_dp", 0) or 0)
+        self.fmt_btn.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.fmt_btn.customContextMenuRequested.connect(lambda _p: choice_menu(self, "⏱ time precision — every duration in ₿ANKON",
+            [(k, v, "") for k, v in TIME_DP.items()], DISPLAY.get("time_dp", 0), self._set_time_dp))
         self.zmq_lbl = QtWidgets.QLabel("  ⚡ zmq —"); self.zmq_lbl.setStyleSheet("color:#5a6b7b; " + CHIP)
         self.zmq_lbl.setToolTip("ZMQ push — real-time block events from bitcoind (no polling)")
         bar.addWidget(self.zmq_lbl)
@@ -8025,6 +8038,11 @@ class Main(QtWidgets.QMainWindow):
         self.logs.q.setText(host); self.logs.do_search()
     def _netlog_for_peer(self, addr, pid=None):
         self.tabs.setCurrentWidget(self.netlog); self.netlog.show_peer(addr, pid); self.netlog.refresh()
+    def _set_time_dp(self, dp):
+        DISPLAY["time_dp"] = dp; QtCore.QSettings("BANKON", "bankon-qt").setValue("display/time_dp", dp)
+        self.statusBar().showMessage(f"⏱ durations now in {TIME_DP[dp].split(' (')[0]}"
+                                     + ("" if dp == 0 else " — log-derived times stay whole seconds unless bitcoin.conf has logtimemicros=1"), 8000)
+        self.do_refresh()
     def _rate_unit_menu(self):
         choice_menu(self, "⇅ rate units — every rate in ₿ANKON", [(k, v[0], "") for k, v in RATE_UNITS.items()],
                     DISPLAY.get("rate_unit"), self._set_rate_unit)

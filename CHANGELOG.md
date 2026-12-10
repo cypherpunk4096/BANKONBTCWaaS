@@ -25,6 +25,7 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **Chart desk:** peek zoom (hold · two-finger · pinch, springs back after release); paints 7× faster (decimation, cosmetic pens, cached layer — crosshair no longer stalls the app). **Time precision** setting: s · ms · µs.
 - **Mempool docks into the Node tab** (⤴ / double-click / hold returns it to its tab; double-click / hold its tab name docks it). **Oracle:** ₿ price on the hour (change, range, σ) from the shared feed; 🌍 GEOmap.oracle option.
 - **Chart desk, TradingView quality:** lightweight-charts techniques re-implemented (ticks, weighted time axis, candle geometry, crisp pixels, axis-label crosshair, last-value line, right offset, persistent legend); studies only on price and only with enough data; page dropdown; network page from the Console's peer history.
 - **CPU in nanoseconds** (schedstat, all threads, 18 dp) in the resource tool, the Console and the Overview. **Geo Map price isolation** (lazy price client).
