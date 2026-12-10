@@ -54,6 +54,39 @@ def choice_menu(parent, title, choices, current, on_pick, pos=None):
 EXPORT_CHOICES = ((1_000, "quick look", "≈ 150 KB"),
                   (20_000, "default", "≈ 3 MB · ~20 min of debug=net"),
                   (200_000, "deep", "≈ 30 MB"))
+# DEPTH buttons — a raised gradient that visibly presses in, and a result state (ok / error) the button shows itself
+DEPTH_BTN = ("QPushButton{color:#eef3f8;font-weight:700;padding:4px 11px;border-radius:6px;border:1px solid #2e6a8f;"
+             "border-bottom:3px solid #0b2a3d;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #24557a,stop:1 #12324a)}"
+             "QPushButton:hover{border-color:#00BFFF;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #2d6896,stop:1 #173f5c)}"
+             "QPushButton:pressed{border-bottom:1px solid #0b2a3d;margin-top:2px;background:#0f2a3e}")
+DEPTH_BTN_OK = DEPTH_BTN.replace("#24557a", "#1d7a55").replace("#12324a", "#0d4a32").replace("#2e6a8f", "#16C784")
+DEPTH_BTN_ERR = DEPTH_BTN.replace("#24557a", "#7a2a24").replace("#12324a", "#4a1410").replace("#2e6a8f", "#f85149")
+# LOG SIZES — Core logs every message size as "(1610562 bytes)". Three choices (QSettings logs/sizes):
+# bytes as logged (default — the log untouched) · binary (1.54 MiB) · decimal (1.61 MB). Display only; copy/save keep the choice.
+LOG_SIZES = {"bytes": "bytes — exactly as Core logs them (default)", "iec": "binary — B · KiB · MiB · GiB", "si": "decimal — B · kB · MB · GB"}
+_SIZE_RE = re.compile(r"\((\d+) bytes\)")
+def log_sizes(text, mode=None):
+    mode = mode or QtCore.QSettings("BANKON", "bankon-qt").value("logs/sizes", "bytes")
+    if mode == "bytes" or not text: return text
+    base, names = (1024, ("B", "KiB", "MiB", "GiB")) if mode == "iec" else (1000, ("B", "kB", "MB", "GB"))
+    def sub(m):
+        v = int(m.group(1)); i = 0; x = float(v)
+        while x >= base and i < 3: x /= base; i += 1
+        return f"({x:.0f} {names[0]})" if i == 0 else f"({x:.2f} {names[i]})"
+    return _SIZE_RE.sub(sub, text)
+def log_sizes_button(parent, on_change):
+    """'size ▾' — the three log-size choices; on_change() re-renders the pane."""
+    b = QtWidgets.QToolButton(parent); b.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+    b.setStyleSheet("QToolButton{border:1px solid #2e4a63;border-radius:5px;padding:3px 8px;color:#c9d4e0}"
+                    "QToolButton:hover{background:#14202e} QToolButton::menu-indicator{image:none}")
+    st = QtCore.QSettings("BANKON", "bankon-qt")
+    def label(): b.setText({"bytes": "sizes: bytes ▾", "iec": "sizes: KiB ▾", "si": "sizes: kB ▾"}[st.value("logs/sizes", "bytes")])
+    m = QtWidgets.QMenu(b); g = QtGui.QActionGroup(m); g.setExclusive(True)
+    for k, lab in LOG_SIZES.items():
+        a = m.addAction(lab); a.setCheckable(True); a.setChecked(st.value("logs/sizes", "bytes") == k); g.addAction(a)
+        a.triggered.connect(lambda _c, k=k: (st.setValue("logs/sizes", k), label(), on_change()))
+    b.setMenu(m); b.setToolTip("How the logged message sizes read — as logged, binary or decimal (display only)"); label()
+    return b
 def export_menu_button(parent, fn):
     """⬇ Export ▾ — the newest debug.log lines to a file: three sizes, each saying what you get."""
     b = QtWidgets.QToolButton(parent); b.setText("⬇ Export ▾"); b.setObjectName("secondary")
@@ -898,11 +931,13 @@ class OverviewTab(QtWidgets.QWidget):
         self.logverb.setToolTip("₿itcoin Core's net debug category — logs every peer connect/disconnect/message.\n"
                                 "Runtime `logging` RPC: instant, no restart, no config write (reverts when Core restarts).")
         self.logverb.toggled.connect(self._verb_toggle); lh.addWidget(self.logverb)
+        self._logbtns = {}
         for text, fn, tip in [("⧉ Copy", self._log_copy, "copy the visible log to the clipboard"),
                               ("⬇ Save", self._log_save, "save the visible log as a file")]:
-            b = QtWidgets.QPushButton(text); b.setObjectName("secondary"); b.setToolTip(tip)
-            b.clicked.connect(fn); lh.addWidget(b)
+            b = QtWidgets.QPushButton(text); b.setToolTip(tip); b.setStyleSheet(DEPTH_BTN); b.setCursor(QtCore.Qt.PointingHandCursor)
+            b.clicked.connect(fn); lh.addWidget(b); self._logbtns[text] = b
         lh.addWidget(export_menu_button(self, self._log_export))
+        lh.addWidget(log_sizes_button(self, lambda: self._tick_log()))
         # header row = PRESS-AND-HOLD drag grip: hold ~½ s on the title, then drag and release
         # toward the bottom (dock below) or the right (dock beside). Buttons still click normally.
         hdrw = QtWidgets.QWidget(); hdrw.setLayout(lh)
@@ -914,6 +949,14 @@ class OverviewTab(QtWidgets.QWidget):
         self._drag = {"press": None, "armed": False, "timer": QtCore.QTimer(self)}
         self._drag["timer"].setSingleShot(True); self._drag["timer"].setInterval(550)
         self._drag["timer"].timeout.connect(self._drag_arm)
+        # 🩺 LOG DIAGNOSTICS — what the log monitor watches, in one row under the buttons (refreshed with the log)
+        self.logdiag = QtWidgets.QLabel("🩺 reading the log…"); self.logdiag.setWordWrap(True); self.logdiag.setTextFormat(QtCore.Qt.RichText)
+        self.logdiag.setStyleSheet("QLabel{background:#070d14;border:1px solid #14405c;border-radius:5px;padding:4px 8px;"
+                                   "font-family:monospace;font-size:11px;color:#c9d4e0}")
+        self.logdiag.setToolTip("From the last 250 log lines + the Console (/api/blockrace · /api/peerratio): the tip and who announced it\n"
+                                "first, announce → connected time, peers in/out, transactions relayed in this window, warnings / errors /\n"
+                                "unreachable dials. Green = healthy · orange = watch · red = act.")
+        ll.addWidget(self.logdiag); self._diag_net = {}; self._diag_t = 0
         self.logmsg = QtWidgets.QLabel(""); self.logmsg.setStyleSheet("color:#8aa0b4;font-size:11px"); ll.addWidget(self.logmsg)
         self.corelog = QtWidgets.QPlainTextEdit(); self.corelog.setReadOnly(True)
         self.corelog.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse | QtCore.Qt.TextSelectableByKeyboard)
@@ -1338,8 +1381,9 @@ class OverviewTab(QtWidgets.QWidget):
             self._logbusy = False
             if self.corelog.textCursor().hasSelection(): return
             sb = self.corelog.verticalScrollBar(); atBottom = sb.value() >= sb.maximum() - 4
-            self.corelog.setPlainText(out)
+            self.corelog.setPlainText(log_sizes(out))
             if atBottom: sb.setValue(sb.maximum())
+            self._log_diagnostics(out)
         def _err(e):
             self._logbusy = False; self.corelog.setPlainText(f"log error: {e}")
         spawn_fn(_tail, _fill, _err)
@@ -1370,16 +1414,71 @@ class OverviewTab(QtWidgets.QWidget):
     def _verb_fail(self, err):
         self.logmsg.setText(f"✗ verbosity: {err}")     # honest revert — the checkbox never lies about node state
         self.logverb.blockSignals(True); self.logverb.setChecked(bool(self._verb_known)); self.logverb.blockSignals(False)
+    def _log_diagnostics(self, out):
+        """One row of what the log monitor watches — parsed from the visible tail, plus the Console's live race/ratio."""
+        lines = out.splitlines()
+        if time.time() - self._diag_t > 60:                          # the Console's numbers: once a minute, off-thread
+            self._diag_t = time.time()
+            def _net():
+                d = {}
+                try: d["race"] = fetch_json("/api/blockrace?n=6")
+                except Exception: pass
+                try: d["ratio"] = fetch_json("/api/peerratio?hours=1")
+                except Exception: pass
+                return d
+            spawn_fn(_net, lambda d: (self._diag_net.update(d or {}), self._log_diagnostics(self.corelog.toPlainText())), lambda _e: None)
+        tip = next((l for l in reversed(lines) if "UpdateTip:" in l), None) or getattr(self, "_diag_tip", None)
+        first = next((l for l in reversed(lines) if "Saw new header" in l or "Saw new cmpctblock header" in l), None) or getattr(self, "_diag_first", None)
+        self._diag_tip, self._diag_first = tip, first                 # 250 lines ≈ seconds of debug=net: remember the last seen
+        span = None
+        try:
+            t0 = datetime.fromisoformat(lines[0][:19]); t1 = datetime.fromisoformat(lines[-1][:19]); span = max(1.0, (t1 - t0).total_seconds())
+        except Exception: pass
+        rx_tx = sum(1 for l in lines if "received: tx (" in l); tx_out = sum(1 for l in lines if "sending tx (" in l)
+        warn = sum(1 for l in lines if "[warning]" in l or "[error]" in l or " Error" in l)
+        unreach = sum(1 for l in lines if "Network is unreachable" in l)
+        drops = sum(1 for l in lines if "no message in first 60 seconds" in l)
+        C = lambda txt, col: f"<span style='color:{col}'>{txt}</span>"
+        parts = []
+        if tip:
+            h = re.search(r"height=(\d+)", tip); ago = None
+            try: ago = (datetime.now(timezone.utc).replace(tzinfo=None) - datetime.fromisoformat(tip[:19])).total_seconds()
+            except Exception: pass
+            parts.append(C(f"⛓ tip {int(h.group(1)):,}" if h else "⛓ tip", "#F7931A") + (f" · {fmt_secs(ago)} ago" if ago is not None else ""))
+        race = (self._diag_net.get("race") or {}).get("blocks") or []
+        if not tip and race:                                           # nothing in the window yet: the Console's last block
+            b = race[-1]; parts.append(C(f"⛓ tip {b['height']:,}", "#F7931A"))
+        if first:
+            fp = re.search(r"peer=(\d+)", first); parts.append(f"first by peer {fp.group(1) if fp else '?'}")
+        elif race and race[-1].get("firstPeer") is not None:
+            parts.append(f"first by peer {race[-1]['firstPeer']}" + (f" ({race[-1]['firstAddr']})" if race[-1].get("firstAddr") else ""))
+        if race and race[-1].get("connect_s") is not None:
+            c = race[-1]["connect_s"]; parts.append(C(f"announce → tip {c:.0f} s", "#16C784" if c <= 15 else "#F7931A" if c <= 60 else "#f85149"))
+        now = (self._diag_net.get("ratio") or {}).get("now") or {}
+        if now: parts.append(f"peers {now.get('out', 0)} out · {now.get('in', 0)} in")
+        if span: parts.append(f"tx ↓{rx_tx} ↑{tx_out} in {fmt_secs(span)} ({rx_tx / span * 60:.0f}/min in)")
+        health = []
+        if warn: health.append(C(f"⚠ {warn} warning/error", "#f85149"))
+        if unreach: health.append(C(f"{unreach} unreachable", "#F7931A"))
+        if drops: health.append(C(f"{drops} handshake drops", "#F7931A"))
+        parts.append(" · ".join(health) if health else C("✓ no warnings · no unreachable dials", "#16C784"))
+        self.logdiag.setText("🩺 " + "  ·  ".join(parts))
+    def _flash(self, key, text, ok=True):
+        """The button answers for itself: it shows the result for 1.6 s, then its own label again."""
+        b = getattr(self, "_logbtns", {}).get(key)
+        if not b: return
+        b.setText(text); b.setStyleSheet(DEPTH_BTN_OK if ok else DEPTH_BTN_ERR)
+        QtCore.QTimer.singleShot(1600, lambda: (b.setText(key), b.setStyleSheet(DEPTH_BTN)))
     def _log_copy(self):
         txt = self.corelog.toPlainText()
         QtWidgets.QApplication.clipboard().setText(txt)
-        self.logmsg.setText(f"✓ copied {len(txt.splitlines()):,} lines to the clipboard")
+        n = len(txt.splitlines()); self.logmsg.setText(f"✓ copied {n:,} lines to the clipboard"); self._flash("⧉ Copy", f"✓ {n:,} lines")
     def _log_save(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save log view",
             str(Path.home() / f"bankon-debug-view-{datetime.now().strftime('%Y-%m-%d-%H%M%S')}.log"),
             "Log files (*.log *.txt)")
         if not path: return
-        try: Path(path).write_text(self.corelog.toPlainText()); self.logmsg.setText(f"✓ saved {path}")
+        try: Path(path).write_text(self.corelog.toPlainText()); self.logmsg.setText(f"✓ saved {path}"); self._flash("⬇ Save", "✓ saved")
         except Exception as e: self.logmsg.setText(f"✗ save failed: {e}")
     def _log_export(self, n=20_000):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, f"Export the last {n:,} log lines",
@@ -1490,6 +1589,7 @@ class LogsTab(QtWidgets.QWidget):
             b = QtWidgets.QPushButton(text); b.setObjectName("secondary"); b.setToolTip(tip)
             b.clicked.connect(fn); row.addWidget(b)
         row.addWidget(export_menu_button(self, self._export))
+        row.addWidget(log_sizes_button(self, lambda: (self._tick(force=True) if self.mode == "live" else None)))
         v.addLayout(row)
         self.verb = Collapsible("Verbosity — debug categories (runtime `logging` RPC · no restart, no config write)",
                                 self._build_verb)
@@ -1531,7 +1631,7 @@ class LogsTab(QtWidgets.QWidget):
         if self.mode != "live" or self.pane.textCursor().hasSelection(): return
         total, lines = r
         sbar = self.pane.verticalScrollBar(); atBottom = sbar.value() >= sbar.maximum() - 4
-        self.pane.setPlainText("\n".join(lines))
+        self.pane.setPlainText(log_sizes("\n".join(lines)))
         if atBottom: sbar.setValue(sbar.maximum())
         shown = len(lines)
         of = f" of {total:,}" if shown != total else ""
@@ -1555,7 +1655,7 @@ class LogsTab(QtWidgets.QWidget):
         def _done(r):
             self._searching = False
             total, out = r
-            self.pane.setPlainText(out or "(no matches)")
+            self.pane.setPlainText(log_sizes(out) or "(no matches)")
             self.pane.verticalScrollBar().setValue(self.pane.verticalScrollBar().maximum())
             self.stat.setText(f"🔍 {total:,} matching lines in debug.log · showing last {len(out.splitlines()):,}"
                               " · tail paused — ● Live to resume")

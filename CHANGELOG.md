@@ -25,6 +25,7 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **Overview log panel:** 🩺 diagnostics row (tip, first announcer, announce→tip, peers, tx relay, warnings) under the buttons; depth buttons that flash their own result; log sizes as bytes / KiB / kB (also on the Logs tab).
 - **Chart desk:** volume / MACD / RSI panes readable at a glance — headers with live coloured values, scales, direction-coloured volume, named MACD crossover, shaded RSI zones, more height; ⤢ pop-out window in sync.
 - **Measurement accuracy:** rate units up to tera in three choices (binary · decimal · bits); disk-monitoring accuracy
   audit (statvfs · psutil · df · du · size_on_disk vs blk/rev · kernel I/O, relative error to 18 dp); ₿ precision

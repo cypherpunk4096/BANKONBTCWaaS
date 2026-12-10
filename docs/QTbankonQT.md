@@ -249,3 +249,12 @@ Tab-by-tab, the current shipped behaviour:
   named — *bullish — MACD above signal* / *bearish — below*. **RSI**: shaded overbought (≥ 70, red) and oversold
   (≤ 30, green) zones, 30 · 50 · 70 scale, the latest value and its zone named. **⤢** opens the whole desk in a large
   window that follows the desk's series and study buttons.
+- **Overview log panel (2026-12-10).** A **🩺 diagnostics row** directly under the buttons — what the log monitor watches,
+  refreshed with the log: ⛓ tip and how long ago, the peer that announced it first, **announce → connected tip** time
+  (green ≤ 15 s · orange ≤ 60 s · red beyond), peers out · in, transactions relayed in the visible window (↓ in · ↑ out,
+  per minute), and warnings / errors / unreachable dials / handshake drops (green ✓ when there are none). The last tip and
+  first-announcer are remembered between refreshes (250 lines of `debug=net` is only seconds) and fall back to the
+  Console's block race. **Buttons with depth**: a raised gradient that visibly presses in, and each button answers for
+  itself — *⧉ Copy* turns green and reads *✓ 250 lines*, *⬇ Save* reads *✓ saved* — for 1.6 s. **sizes ▾** on the log
+  panel and the Logs tab: Core's *(1610562 bytes)* as logged (default), binary *(1.54 MiB)* or decimal *(1.61 MB)* —
+  display only.
