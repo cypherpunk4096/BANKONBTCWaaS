@@ -274,3 +274,21 @@ is 11 GB. Moving `chainstate/` alone to the SSD (symlinked from SOLID) would rem
 loop for why). Until then, the honest answer to "256 peers?" on this hardware is that inbound peers cost
 disk seeks this node does not have to spare; the BTC.oracle's **optimal in : out** reading shows the
 reciprocity point from live numbers.
+
+### The 05:08–05:14Z log — catch-up accelerating, and the churn that was left
+
+- **Block connect time is falling as the cache warms:** 172 s → 130 → 187 → 98 per block just after
+  start, then 49, 44, 40, 31 s (median 46 s over the last 19) as the in-memory UTXO cache grew from 2 MiB
+  to 33 MiB. The tip moved from 979455 to 979479 in about 35 minutes and is closing the gap.
+- **The batches of *"socket no message in first 60 seconds"* line up with UpdateTip** (05:11:34, 05:13:07):
+  while a block connects, the message handler waits, so peers that arrived in that window miss the 60 s
+  handshake and are dropped. Same cause as before; it shrinks as blocks get faster.
+- **The *"timeout of inflight wtx … from peer=42"* lines** are transactions requested during a stall and not
+  received in time; Core simply asks another peer (peer=39 in the next line). Harmless.
+- **Nine DNS-seed hostnames were `addnode=`** ("so we never sit at 0 connections again"). Each resolved to one
+  random node, held a manual slot (Core allows 8) and was re-dialled every minute — most of the
+  *"trying … (manual) to seed.…"* / *"socket closed"* churn. Converted to `seednode=` (asked once for addresses;
+  Core already queries the same seeds with `dns=1`). Backup `bitcoin.conf.bak-20261209221622`; revert by
+  changing `seednode=` back to `addnode=`.
+- **PCP lines at 05:11 are expected**: `natpmp=0` applies at the next restart, together with the dial's level 3
+  (dbcache 2048, par 3) and the seednode change. No restart was forced mid-catch-up.
