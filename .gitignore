@@ -44,6 +44,11 @@ passwords.*
 bankon-console/.history
 bankon-console/.feehistory
 bankon-console/.monhistory
+# peer efficiency + network map + hygiene settings — runtime network details, never committed (2026-12-10)
+bankon-console/.peerhistory
+bankon-console/.peermap
+bankon-console/.peermap.1
+bankon-console/.hygiene.json
 
 # bankon-vault policy runtime state
 **/.policy_state.json

@@ -115,6 +115,12 @@ whether it is the **live RPC truth** or a **log-window event count**, because th
   every process's RSS (1 min) into bounded local logs, served with computed stats
   and leak verdicts at `/api/fees` and `/api/monit0r`. Measured locally — never an
   external API.
+- **🏁 Peer efficiency + block race** — the Console measures in/out peers, bandwidth and efficiency every
+  minute (`/api/peerratio`, settings compared on real traffic) and names the peer that announces each block
+  first, with connect time and transactions per block (`/api/blockrace`); both show in the ₿TC.oracle.
+- **🧊 I.C.E. keeps the link honest** — netkeep watchdog (survives drops, reconnect ladder), Wi-Fi survey and
+  band steer, roam events, confirmed quality; bounded logs with hygiene, and shred on exit as an option.
+- **☰ One way in** — a single GNOME-style accordion menu (Ctrl+K) across the Qt app, the Console and the WaaS.
 - **Watchdog + doctor** — `bankon-monitor.sh` (systemd timer) and `bankon doctor`.
 - **⛓ Core keeps running when the UI is off.** Keeping Bitcoin Core up to date is part of the
   purpose of these diagnostics: `bitcoind` is its own user service (linger on), `bankon stop`

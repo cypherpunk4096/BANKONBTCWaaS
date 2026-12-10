@@ -33,8 +33,8 @@ New here? Start with **[../README.md](../README.md)** then **[../USAGE.md](../US
 | [../bankonos/README.md](../bankonos/README.md) | **bankonOS installer** — sovereign workstation, multi-OS (Alpine/OpenBSD favoured, Debian-compatible), modular |
 | [origins.md](origins.md) | **Origins & lineage** — bankonme (founding vision) → … → cypherpunk2048; + [bankonme-archive.txt](bankonme-archive.txt) |
 | [security.md](security.md) | Non-custodial guarantees, auth, backups, offline client, **quantum posture — continued CP2048-QR compliance** |
-| [ICE.md](ICE.md) | **🧊 I.C.E.** — the TOOL: the wall between the network and the wallet (thermal scaling + RF AIRGAP + ufw) + the **blackICE** roadmap (🖤 blackICE the theme is unrelated) |
-| [operations.md](operations.md) | Launcher, systemd, monitoring, multi-node, pruning |
+| [ICE.md](ICE.md) | **🧊 I.C.E.** — the TOOL: the wall between the network and the wallet (thermal scaling + RF AIRGAP + ufw), **netkeep + Wi-Fi handlers** (survey · band steer · roam · confirmed quality), the EtherApe integration to come, + the **blackICE** roadmap (🖤 blackICE the theme is unrelated) |
+| [operations.md](operations.md) | Launcher, systemd, monitoring, multi-node, pruning, bounded logs + hygiene, the **2026-12-09 peer/link incident** and why more peers did not speed the node (spinning-disk seek ceiling), peer efficiency, block race and the peer trial |
 | [testing.md](testing.md) | Sign / e2e / multisig / anchor test suites |
 | [waas-accuracy.md](waas-accuracy.md) | Accurate WaaS positioning — proven vs built vs gated vs future |
 | [wallet-categories.md](wallet-categories.md) | All Bitcoin Core wallet RPCs, categorized |
