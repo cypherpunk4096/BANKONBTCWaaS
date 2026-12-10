@@ -361,6 +361,18 @@ keys** — extended from *manual wall* to *autonomous perimeter*.
 Manual thermal scaling + `rfkill` AIRGAP; GTK tray; clean exit; optional boot persistence. The wall
 exists, but a human raises it.
 
+### Next — continue the I.C.E. integration of EtherApe (network diagnostics)
+**To do, carried forward (2026-12-10):** bring [EtherApe](reference/etherape.md) into I.C.E. as a first-class network
+diagnostic, alongside the data the Console now keeps:
+- **Launch from I.C.E.** with the Bitcoin filter preset (`pkexec etherape -f 'port 8333 or port 8334'`, plus Tor `9050`
+  / I2P `7656` presets) and the active interface chosen from netkeep (`wlp3s0` / `eno1`), in-app button + `ice.py` row.
+- **Replay what BANKON recorded:** feed a bounded tcpdump capture (`ice_lan` captures) to `etherape -r`, so a drop or a
+  burst seen in `/api/peerratio` / `/api/blockrace` can be replayed visually.
+- **Cross-check, never replace:** EtherApe's per-host traffic against the Console's `.peermap` per-peer bytes and the
+  Net Map / Geo Map comets — the same peer should be the same size in all three.
+- **Honesty:** EtherApe needs pcap privileges (root via `pkexec`) and sees every host on the link, not only peers;
+  label it as host-level evidence. Optional dependency (`apt install etherape`); I.C.E. degrades to its own views without it.
+
 ### Phase 1 — Policy & automation
 Make the wall raise itself around danger.
 - **Signing-session hooks** — BANKON tells blackICE when key generation / PSBT signing begins and

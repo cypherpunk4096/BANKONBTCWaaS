@@ -1,0 +1,9 @@
+[Unit]
+Description=BANKON peer trial tick (every 10 min; does nothing unless a trial is active)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

@@ -439,6 +439,8 @@ const RENDER={
           <p style="margin:.5rem 0 0"><button id="hygtrim" title="keep the newest 64 MB of debug.log as debug.log.1 and truncate the live file (bitcoind keeps writing)">✂ trim debug.log now</button>
             <button id="hygshred" title="shred(1) every local record of who this node talked to: the Qt evidence trail, the addrman census, the measured-fast index and the rotated debug.log — 7 overwrite passes + zero + unlink. peers.dat and your favourites stay.">🔥 shred network activity + log</button>
             <span id="hygmsg" class="muted"></span></p>
+          <p style="margin:.4rem 0 0"><label title="coreutils shred(1) — the Debian tool: overwrite passes + zero pass + unlink. Runs ONLY when the console exits; while it runs the logs keep measuring."><input type="checkbox" id="hygsoe"/> 🔥 shred the network-detail logs on exit</label>
+            <span class="muted" id="hygsoefiles" style="font-size:.8rem"></span></p>
         </div></details>
         <div id="lstat" class="muted" style="margin:.4rem 0">—</div>
         <div id="llog" class="logpane" style="max-height:58vh">loading…</div>`;
@@ -457,6 +459,10 @@ const RENDER={
           '<b>exports</b><span>'+mb(r.exports.bytes)+' · '+esc(r.exports.dir)+'</span></div>';
       };
       el.__loadHyg=loadHyg; loadHyg();
+      (async()=>{const r=await fetch('/api/hygiene/shred-on-exit').then(r=>r.json()).catch(()=>null); const cb=document.getElementById('hygsoe'); if(!r||!cb)return;
+        cb.checked=!!r.shredOnExit; document.getElementById('hygsoefiles').textContent=`(${r.passes} passes · ${r.files.map(f=>f.split('/').pop()).join(', ')})`;
+        cb.onchange=async()=>{const x=await fetch('/api/hygiene/shred-on-exit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({on:cb.checked,passes:r.passes||3})}).then(r=>r.json()).catch(e=>({ok:false,error:String(e)}));
+          document.getElementById('hygmsg').innerHTML=x.ok?`<span class="ok">✓ shred on exit ${x.shredOnExit?'ON':'OFF'}</span>`:`<span class="err">✗ ${esc(x.error||'failed')}</span>`;};})();
       el.querySelector('#hygtrim').onclick=async()=>{const m=document.getElementById('hygmsg'); m.textContent='trimming…';
         const r=await fetch('/api/hygiene/debuglog',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(r=>r.json()).catch(e=>({ok:false,error:String(e)}));
         m.innerHTML=r.ok?'<span class="ok">✓ trimmed '+mb(r.bytes)+' → kept '+mb(r.kept)+' as debug.log.1</span>':'<span class="err">✗ '+esc(r.error||'failed')+'</span>'; loadHyg();};

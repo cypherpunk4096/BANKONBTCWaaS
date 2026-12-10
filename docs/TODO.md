@@ -71,3 +71,8 @@ Companion to `ROADMAP.md`. `[ ]` todo · `[~]` in progress · `[x]` done · `[!]
 - [x] Multi-node manager (`bankon-nodes.sh`)
 - [x] Roadmap + TODO
 - [x] Documentation set (`docs/`: getting-started, architecture, wallets, api, console, security, operations, testing)
+
+## Network diagnostics (carried forward 2026-12-10)
+- [ ] **I.C.E. × EtherApe integration** — launch with Bitcoin/Tor/I2P filter presets from I.C.E., replay ICE captures, cross-check against the Console's `.peermap` and the Net/Geo Map comets (see [ICE.md](ICE.md#next--continue-the-ice-integration-of-etherape-network-diagnostics))
+- [ ] Run the peer **trial** (`bankon-core-resources.py peers trial start`) and read `GET /api/peerratio` `settings[]` to choose maxconnections from evidence
+- [ ] Qt + web **accordion menu** (single-point GNOME-style access to every tab), modular across the dApp

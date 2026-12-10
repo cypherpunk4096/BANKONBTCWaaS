@@ -292,3 +292,25 @@ reciprocity point from live numbers.
   changing `seednode=` back to `addnode=`.
 - **PCP lines at 05:11 are expected**: `natpmp=0` applies at the next restart, together with the dial's level 3
   (dbcache 2048, par 3) and the seednode change. No restart was forced mid-catch-up.
+
+## 🏁 Peer efficiency, block race and the peer trial
+
+- **Always measuring.** The Console samples `getpeerinfo` every minute (in/out counts, per-direction rates,
+  chain-moving share, ping, reciprocal inbound count) into `.peerhistory` (≈ 2 MB, 48 h) and a compact
+  per-peer **network map** into `.peermap` (≤ 5 MB + one rotated segment). Every sample is tagged with the
+  configured `maxconnections` (and the trial arm, when one runs), so `GET /api/peerratio` compares settings
+  on this node's real traffic. `GET /api/blockrace` names the peer that announced each block first and how
+  long the node took to connect it (2026-12-10: 3–11 s once synced, 40–450 s during the catch-up).
+- **What Core allows.** Outbound is ≈ min(10, maxconnections) automatic (8 full-relay + 2 block-relay) plus at
+  most 8 manual (`addnode`); everything above that is inbound. "256 out" is not possible in stock Core.
+- **The live maximum is 256**, with room to grow: the resource tool accepts any value up to 8192 and has a
+  🌐 `global` profile (2048) — Core raises its own fd limit (hard limit 1,048,576 here); the growth is inbound.
+- **The trial (manual start).** `bankon-core-resources.py peers trial start [--hours 6]` steps through five arms —
+  256 · 64 · 4:1 out:in (`maxconnections 14`, ≈ 10 : 3) · minimal 1:1 (`21`, ≈ 10 : 10) · max outbound ≈ 18
+  (256 + the 8 fastest measured peers via `addnode`) — restarting Core at each arm, then restores the operator's
+  setting; `peers trial status | stop`. `systemd/bankon-peer-trial.{service,timer}` advance it every 10 min once
+  installed (`cp systemd/bankon-peer-trial.* ~/.config/systemd/user/ && systemctl --user enable --now bankon-peer-trial.timer`).
+  Not installed by default: it restarts the node once per arm (each restart re-imports the mempool, ~30 min of stalls).
+- **Shred on exit (option, OFF by default).** Hygiene accordion → *🔥 shred the network-detail logs on exit*, or
+  `POST /api/hygiene/shred-on-exit {on:true, passes:3}`: `.peermap*`, `.peerhistory` and `node-census.json` are
+  destroyed with coreutils `shred -u -z -n 3` (Debian's own tool) only when the Console stops.

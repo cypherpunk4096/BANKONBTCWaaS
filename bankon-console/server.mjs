@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { readFileSync, existsSync, readdirSync, writeFileSync, mkdirSync, rmSync, statSync, realpathSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { homedir, cpus as oscpus, loadavg, totalmem, freemem } from 'node:os';
-import { spawn, execFile, execSync } from 'node:child_process';
+import { spawn, execFile, execSync, execFileSync } from 'node:child_process';
 import net from 'node:net';
 import { promises as dnsp } from 'node:dns';
 import { apiAuth, rateLimit } from '../shared/security.mjs';
@@ -1748,6 +1748,158 @@ app.get('/api/monit0r', (req, res) => {
 setInterval(warmCheap, Number(process.env.BANKON_WARM_MS) || 25000); warmCheap();
 setInterval(warmChain, 30000); warmChain();
 if (HAMMER) { setInterval(burstBlocks, 60000); burstBlocks(); }   // continuous burst only if opted in
+
+// ---- 🏁 PEER EFFICIENCY — in/out ratio + efficiency sampled every minute, kept 48 h ------------
+// Same law as the Qt BTC.oracle: per-direction byte RATES from getpeerinfo deltas, the share of bytes
+// that move the chain (bytesrecv_per_msg block · cmpctblock · blocktxn · headers), and the reciprocity
+// ratio (inbound count whose upload equals what outbound downloads). Persisted to .peerhistory (JSONL,
+// ~2 MB bound) so the measurement CONTINUES whether or not any UI is open.
+const PEER_FILE = join(__dir, '.peerhistory');
+const PEERMAP_FILE = join(__dir, '.peermap');
+const BLOCK_MSGS = ['block', 'cmpctblock', 'blocktxn', 'headers'];
+let PEER_HIST = [];
+try { PEER_HIST = readFileSync(PEER_FILE, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)).slice(-2880); } catch {}
+let _pPrev = null;
+const _maxConn = () => { try { const m = /^\s*maxconnections\s*=\s*(\d+)/m.exec(readFileSync(`${BTC_DATADIR}/bitcoin.conf`, 'utf8')); return m ? +m[1] : 125; } catch { return null; } };
+const _trialArm = () => { try { const t = JSON.parse(readFileSync(join(homedir(), '.config', 'bankon', 'core-resources.json'), 'utf8')).trial; return t && t.active ? t.arms[t.idx]?.name ?? null : null; } catch { return null; } };
+async function _peerSample() {
+  let peers;
+  try { peers = await rpc('full', 'getpeerinfo', [], null, 20000); } catch { return; }
+  if (!Array.isArray(peers)) return;
+  const now = Date.now() / 1000, cur = {};
+  const d = { in: { n: 0, rin: 0, rout: 0, blk: 0, tot: 0, ping: [] }, out: { n: 0, rin: 0, rout: 0, blk: 0, tot: 0, ping: [] } };
+  const dt = _pPrev ? now - _pPrev.t : null;
+  for (const p of peers) {
+    const x = d[p.inbound ? 'in' : 'out']; x.n++;
+    cur[p.id] = [p.bytesrecv || 0, p.bytessent || 0];
+    const pv = _pPrev?.b[p.id];
+    if (dt && pv) { x.rin += Math.max(0, (p.bytesrecv - pv[0])) / dt; x.rout += Math.max(0, (p.bytessent - pv[1])) / dt; }
+    const per = p.bytesrecv_per_msg || {};
+    x.blk += BLOCK_MSGS.reduce((a, m) => a + (per[m] || 0), 0); x.tot += (p.bytesrecv || 0) + (p.bytessent || 0);
+    if (p.pingtime) x.ping.push(p.pingtime * 1000);
+  }
+  _pPrev = { t: now, b: cur };
+  if (!dt) return;
+  const med = a => a.length ? a.sort((x, y) => x - y)[Math.floor(a.length / 2)] : null;
+  const perInUp = d.in.n ? d.in.rout / d.in.n : 0;
+  const s = { t: Math.floor(now), in: d.in.n, out: d.out.n, maxConn: _maxConn(), arm: _trialArm(),
+    outRin: Math.round(d.out.rin), outRout: Math.round(d.out.rout), inRin: Math.round(d.in.rin), inRout: Math.round(d.in.rout),
+    outEff: d.out.tot ? +(d.out.blk / d.out.tot).toFixed(4) : null, inEff: d.in.tot ? +(d.in.blk / d.in.tot).toFixed(4) : null,
+    outPing: med(d.out.ping), inPing: med(d.in.ping),
+    reciprocalIn: perInUp > 0 ? Math.max(1, Math.round(d.out.rin / perInUp)) : null };
+  PEER_HIST.push(s); if (PEER_HIST.length > 2880) PEER_HIST = PEER_HIST.slice(-2880);
+  // 🗺 NETWORK MAP log — who, where, how, per minute: compact rows, ≤ 5 MB + one rotated segment (≤ 10 MB total)
+  try {
+    const rows = peers.map(p => ({ id: p.id, a: p.addr, net: p.network, dir: p.inbound ? 'in' : 'out', ty: p.connection_type,
+      tr: p.transport_protocol_type, v: (p.subver || '').replace(/\//g, ''), ping: p.pingtime != null ? Math.round(p.pingtime * 1000) : null,
+      up: Math.round(now - (p.conntime || now)), rx: p.bytesrecv, tx: p.bytessent }));
+    await fsp.appendFile(PEERMAP_FILE, JSON.stringify({ t: Math.floor(now), maxConn: s.maxConn, peers: rows }) + '\n');
+    if (statSync(PEERMAP_FILE).size > 5 * 1024 * 1024) { try { rmSync(PEERMAP_FILE + '.1'); } catch {} await fsp.rename(PEERMAP_FILE, PEERMAP_FILE + '.1'); }
+  } catch {}
+  try {
+    await fsp.appendFile(PEER_FILE, JSON.stringify(s) + '\n');
+    if (statSync(PEER_FILE).size > 2 * 1024 * 1024) writeFileSync(PEER_FILE, PEER_HIST.slice(-1440).map(x => JSON.stringify(x)).join('\n') + '\n');
+  } catch {}
+}
+setInterval(_peerSample, 60 * 1000); setTimeout(_peerSample, 15000); setTimeout(_peerSample, 75000);
+app.get('/api/peerratio', (req, res) => {
+  const hours = Math.max(1, Math.min(48, Number(req.query.hours) || 6));
+  const cut = Date.now() / 1000 - hours * 3600, rows = PEER_HIST.filter(r => r.t >= cut);
+  const avg = k => { const v = rows.map(r => r[k]).filter(x => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+  const now = rows[rows.length - 1] || null;
+  const summary = { samples: rows.length, avgIn: avg('in'), avgOut: avg('out'), avgOutRin: avg('outRin'), avgInRout: avg('inRout'),
+                    avgOutEff: avg('outEff'), avgInEff: avg('inEff'), avgReciprocalIn: avg('reciprocalIn') };
+  if (now && summary.avgOutRin) {           // the live minute against the window average (= 1.00)
+    summary.nowVsAvg = { download: now.outRin / summary.avgOutRin, peers: (now.in + now.out) / ((summary.avgIn || 0) + (summary.avgOut || 1)) };
+  }
+  const by = {};
+  for (const r of PEER_HIST) { const k = r.arm || `maxconnections ${r.maxConn ?? '?'}`; (by[k] = by[k] || []).push(r); }
+  const A = (rs, k) => { const v = rs.map(r => r[k]).filter(x => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+  const allDown = A(PEER_HIST, 'outRin'), allUp = A(PEER_HIST, 'inRout') + (A(PEER_HIST, 'outRout') || 0);
+  const settings = Object.entries(by).map(([k, rs]) => {
+    const down = (A(rs, 'outRin') || 0) + (A(rs, 'inRin') || 0), up = (A(rs, 'outRout') || 0) + (A(rs, 'inRout') || 0);
+    return { setting: k, samples: rs.length, avgOut: A(rs, 'out'), avgIn: A(rs, 'in'), down_Bps: down, up_Bps: up,
+             outInRatio: A(rs, 'in') ? A(rs, 'out') / A(rs, 'in') : null, outEff: A(rs, 'outEff'), inEff: A(rs, 'inEff'),
+             outPing: A(rs, 'outPing'), cost_x: (allDown + allUp) ? (down + up) / (allDown + allUp) : null };
+  });
+  res.json({ ok: true, hours, now, summary, settings, series: rows });
+});
+
+// ---- 🔥 SHRED ON EXIT — the network-detail logs leave nothing behind when the console stops (OFF by default)
+// coreutils shred(1) (Debian's own: -u unlink · -z final zero pass · -n N overwrite passes). Only at EXIT — the
+// logs keep measuring while the console runs. Setting persists in .hygiene.json; POST /api/hygiene/shred-on-exit.
+const HYG_FILE = join(__dir, '.hygiene.json');
+const _hyg = () => { try { return JSON.parse(readFileSync(HYG_FILE, 'utf8')); } catch { return { shredOnExit: false, passes: 3 }; } };
+const NET_DETAIL_FILES = () => [PEERMAP_FILE, PEERMAP_FILE + '.1', PEER_FILE, CENSUS_FILE].filter(f => existsSync(f));
+app.get('/api/hygiene/shred-on-exit', (req, res) => res.json({ ok: true, ..._hyg(), files: NET_DETAIL_FILES(), tool: 'coreutils shred(1)' }));
+app.post('/api/hygiene/shred-on-exit', (req, res) => {
+  if (!NODE_CONTROL) return res.status(403).json({ ok: false, error: 'node control disabled' });
+  const h = { shredOnExit: req.body?.on === true, passes: Math.max(1, Math.min(35, Number(req.body?.passes) || 3)) };
+  try { writeFileSync(HYG_FILE, JSON.stringify(h)); } catch (e) { return res.json({ ok: false, error: String(e.message) }); }
+  res.json({ ok: true, ...h, files: NET_DETAIL_FILES() });
+});
+let _exiting = false;
+function _onExit(sig) {
+  if (_exiting) return; _exiting = true;
+  const h = _hyg();
+  if (h.shredOnExit) {
+    for (const f of NET_DETAIL_FILES()) {
+      try { execFileSync('shred', ['-u', '-z', '-n', String(h.passes || 3), f], { timeout: 60000 }); console.log(`[hygiene] shred on exit: ${f}`); }
+      catch (e) { console.error(`[hygiene] shred failed ${f}: ${e.message}`); }
+    }
+  }
+  process.exit(0);
+}
+process.on('SIGTERM', () => _onExit('SIGTERM')); process.on('SIGINT', () => _onExit('SIGINT'));
+
+// ---- 🏁 BLOCK RACE — which peer announces each new block FIRST, and how fast the node connects it ----
+// Read from the bounded log tail (never the whole file): "Saw new header hash=H height=N peer=P" is Core's
+// own record of the first announcement of a header; "received block H peer=P" the full block; UpdateTip
+// the moment it was connected (with cumulative tx → transactions in that block).
+app.get('/api/blockrace', async (req, res) => {
+  const n = Math.max(1, Math.min(144, Number(req.query.n) || 24));
+  const text = await logTailText(LOG_TAIL_CAP);
+  const ts = l => Date.parse(l.slice(0, 20)) / 1000;
+  const first = new Map(), got = new Map(), tips = [];
+  for (const l of text.split('\n')) {
+    let m;
+    if ((m = /Saw new (?:cmpctblock )?header hash=([0-9a-f]{64}) height=(\d+) peer=(\d+)/.exec(l))) {
+      if (!first.has(m[1])) first.set(m[1], { t: ts(l), height: +m[2], peer: +m[3] });
+    } else if ((m = /received block ([0-9a-f]{64}) peer=(\d+)/.exec(l))) {
+      if (!got.has(m[1])) got.set(m[1], { t: ts(l), peer: +m[2] });
+    } else if ((m = /UpdateTip: new best=([0-9a-f]{64}) height=(\d+) .*? tx=(\d+) date='([^']+)'/.exec(l))) {
+      tips.push({ hash: m[1], height: +m[2], txCum: +m[3], mined: Date.parse(m[4]) / 1000, connected: ts(l) });
+    }
+  }
+  let addr = {};
+  try { const r = await rpcCached('full', 'getpeerinfo'); for (const p of (r?.value || [])) addr[p.id] = { addr: p.addr, inbound: p.inbound, type: p.connection_type, minping: p.minping }; } catch {}
+  const blocks = [];
+  for (let i = 1; i < tips.length; i++) {
+    const t = tips[i], prev = tips[i - 1];
+    if (t.height !== prev.height + 1) continue;
+    const f = first.get(t.hash), g = got.get(t.hash);
+    const txs = t.txCum - prev.txCum, interval = t.mined - prev.mined;
+    blocks.push({ height: t.height, hash: t.hash, txs, interval_s: interval, tx_per_s: interval > 0 ? +(txs / interval).toFixed(2) : null,
+      firstPeer: f?.peer ?? null, firstAddr: f ? (addr[f.peer]?.addr || null) : null, firstInbound: f ? (addr[f.peer]?.inbound ?? null) : null,
+      heardAfterMined_s: f ? Math.round(f.t - t.mined) : null,          // miner clocks drift ±minutes: indicative only
+      blockPeer: g?.peer ?? null, fetch_s: f && g ? +(g.t - f.t).toFixed(1) : null,
+      connect_s: f ? +(t.connected - f.t).toFixed(1) : null });          // announcement → connected tip
+  }
+  const recent = blocks.slice(-n);
+  const tally = {};
+  for (const b of recent) if (b.firstPeer != null) {
+    const k = b.firstPeer; tally[k] = tally[k] || { peer: k, addr: b.firstAddr, inbound: b.firstInbound, firsts: 0, connect: [] };
+    tally[k].firsts++; if (b.connect_s != null) tally[k].connect.push(b.connect_s);
+  }
+  const med = a => a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)] : null;
+  const leaders = Object.values(tally).map(x => ({ peer: x.peer, addr: x.addr, inbound: x.inbound, firsts: x.firsts,
+    medianConnect_s: med(x.connect), stillConnected: !!addr[x.peer], minping_ms: addr[x.peer]?.minping != null ? Math.round(addr[x.peer].minping * 1000) : null }))
+    .sort((a, b) => b.firsts - a.firsts);
+  const c = recent.map(b => b.connect_s).filter(x => x != null), tps = recent.map(b => b.tx_per_s).filter(x => x != null);
+  res.json({ ok: true, blocks: recent, leaders, logWindow: { from: tips[0]?.connected ?? null, tips: tips.length },
+    summary: { blocks: recent.length, medianConnect_s: med(c), medianTxPerBlock: med(recent.map(b => b.txs)), medianTxPerS: med(tps),
+               fromInbound: recent.filter(b => b.firstInbound === true).length, fromOutbound: recent.filter(b => b.firstInbound === false).length } });
+});
 
 // ---- 🧹 HYGIENE — the console cleans up after itself, and after the node's log ----------------
 // Everything the console persists is bounded already (.feehistory / .monhistory ≈ 2 MB, node-census =

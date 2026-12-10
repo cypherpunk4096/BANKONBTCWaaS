@@ -17,11 +17,14 @@ Used by the launcher slider, by I.C.E. (autonomous thermal backoff) and from the
     bankon-core-resources.py cpu set <60|80|100> cap the CPU frequency at that % of its maximum
                                                  (cpufreq scaling_max_freq; pkexec prompt when not root)
     bankon-core-resources.py journal-cap [MB]    (root) cap journald at MB (default 512) and vacuum now
+    bankon-core-resources.py peers trial start [--hours 6] | status | stop | tick
+                                                 step through peer-setting ARMS, each measured by the Console's
+                                                 /api/peerratio (in/out, bandwidth, efficiency); tick runs from a timer
 
 PEER profiles (maxconnections, independent of the dial level — the override wins over the level):
   🪶 minimal 8 + blocksonly   hyper-efficient: 8 outbound, no inbound, no tx relay (~90 % less
                               bandwidth); blocks still arrive and your own txs still broadcast
-  🐢 lean 16 · ⚖ default 64 · 🚀 wide 128 · 🔥 max 256 (bounded by `ulimit -n`; Core trims)
+  🐢 lean 16 · ⚖ default 64 · 🚀 wide 128 · 🔥 max 256 · 🌐 global 2048 (any N up to 8192; Core trims to its fds)
   Lowering is applied LIVE by disconnecting the excess (inbound first); raising needs a restart.
 
 LIVE levers — apply instantly to the running bitcoind, no restart, no root:
@@ -55,8 +58,9 @@ PEERS = {   # profile → conf keys; "default" is BANKON's default (Core's own i
     "default": dict(maxconnections=64),
     "wide":    dict(maxconnections=128),
     "max":     dict(maxconnections=256),
-}
-PEER_ICONS = {"minimal": "🪶", "lean": "🐢", "default": "⚖", "wide": "🚀", "max": "🔥", "custom": "⚙"}
+    "global":  dict(maxconnections=2048),   # room to expand: Core raises its own fd limit (hard limit here: 1,048,576);
+}                                           # outbound stays ≈10 automatic + 8 manual — the growth is all inbound
+PEER_ICONS = {"minimal": "🪶", "lean": "🐢", "default": "⚖", "wide": "🚀", "max": "🔥", "global": "🌐", "custom": "⚙"}
 BEGIN, END = "# >>> bankon-core-resources", "# <<< bankon-core-resources"
 
 
@@ -269,7 +273,7 @@ def set_peers(spec, blocksonly=None, restart=False):
         prof = dict(PEERS[spec]); profile = spec
         if blocksonly is not None: prof["blocksonly"] = int(bool(blocksonly))
     else:
-        n = max(1, min(512, int(spec)))
+        n = max(1, min(8192, int(spec)))                         # ceiling = room to grow toward "global"; Core trims to its fds
         profile = next((k for k, v in PEERS.items() if v["maxconnections"] == n and not (v.get("blocksonly") and not blocksonly)), "custom")
         prof = dict(maxconnections=n, blocksonly=int(bool(blocksonly)))
     st["peers"] = dict(n=prof["maxconnections"], profile=profile, blocksonly=bool(prof.get("blocksonly")),
@@ -522,6 +526,94 @@ def journal_cap(mb=512):
     return dict(ok=v.returncode == 0, capMB=mb, vacuum=(v.stderr or v.stdout).strip()[-300:], usage=u)
 
 
+# ── PEER TRIAL: compare settings on THIS node with real traffic ─────────────────────────────────
+# Core's outbound is fixed: ≈ min(10, maxconnections) automatic (8 full-relay + 2 block-relay) plus at most 8
+# manual (addnode). Inbound takes what maxconnections leaves above ~11. So "256 out" is impossible in stock
+# Core; the arms below are what CAN be set. Each runs `hours`, the Console tags its samples with the arm name.
+TRIAL_ARMS = [
+    dict(name="256 · mostly inbound",          n=256, addnode=0, note="≈10 out : up to 245 in"),
+    dict(name="64 · BANKON default",           n=64,  addnode=0, note="≈10 out : up to 53 in"),
+    dict(name="4:1 out:in",                    n=14,  addnode=0, note="≈10 out : 3 in (3.3 : 1 — nearest 4 : 1 Core allows)"),
+    dict(name="minimal 1:1",                   n=21,  addnode=0, note="≈10 out : 10 in — the smallest even split"),
+    dict(name="max outbound ≈18",              n=256, addnode=8, note="10 automatic + 8 fastest measured peers via addnode"),
+]
+CONSOLE = os.environ.get("BANKON_CONSOLE_URL", "http://127.0.0.1:8090")
+
+
+def _fastest(k=8):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"{CONSOLE}/api/node/fastnodes", timeout=10) as r:
+            nodes = json.loads(r.read().decode()).get("nodes") or []
+    except Exception:
+        return []
+    out = []
+    for n in nodes:
+        a = n.get("addr") or n.get("address")
+        if a and ".onion" not in a and ".i2p" not in a and a not in out: out.append(a)
+        if len(out) >= k: break
+    return out
+
+
+def _apply_arm(arm, st):
+    for a in st.get("trial", {}).get("added", []):                     # undo the previous arm's manual peers
+        _cli("addnode", a, "remove")
+    added = []
+    res = set_peers(str(arm["n"]), restart=True)
+    if arm["addnode"]:
+        for a in _fastest(arm["addnode"]):
+            rc, _o = _cli("addnode", a, "add")
+            if rc == 0: added.append(a)
+    st = load_state(); st.setdefault("trial", {})["added"] = added; save_state(st)
+    return dict(arm=arm["name"], restart=res.get("restart"), added=added)
+
+
+def trial_start(hours=6.0):
+    st = load_state()
+    st["trial"] = dict(active=True, idx=0, hours=float(hours), started=time.time(), arm_started=time.time(),
+                       arms=TRIAL_ARMS, added=[], restore=(st.get("peers") or {}).get("n"), log=[])
+    save_state(st)
+    r = _apply_arm(TRIAL_ARMS[0], load_state())
+    st = load_state(); st["trial"]["log"].append(dict(t=time.time(), **r)); save_state(st)
+    return trial_status()
+
+
+def trial_tick():
+    st = load_state(); t = st.get("trial") or {}
+    if not t.get("active"): return dict(active=False)
+    if time.time() - t["arm_started"] < t["hours"] * 3600: return trial_status()
+    t["idx"] += 1
+    if t["idx"] >= len(t["arms"]):                                      # done: restore the operator's own setting
+        for a in t.get("added", []): _cli("addnode", a, "remove")
+        t["active"] = False; t["finished"] = time.time(); st["trial"] = t; save_state(st)
+        res = set_peers(str(t["restore"]), restart=True) if t.get("restore") else clear_peers(restart=True)
+        st = load_state(); st["trial"]["log"].append(dict(t=time.time(), arm="restored", restart=res.get("restart"))); save_state(st)
+        return trial_status()
+    t["arm_started"] = time.time(); st["trial"] = t; save_state(st)
+    r = _apply_arm(t["arms"][t["idx"]], load_state())
+    st = load_state(); st["trial"]["log"].append(dict(t=time.time(), **r)); save_state(st)
+    return trial_status()
+
+
+def trial_stop():
+    st = load_state(); t = st.get("trial") or {}
+    if not t.get("active"): return dict(active=False)
+    for a in t.get("added", []): _cli("addnode", a, "remove")
+    t["active"] = False; t["stopped"] = time.time(); st["trial"] = t; save_state(st)
+    res = set_peers(str(t["restore"]), restart=True) if t.get("restore") else clear_peers(restart=True)
+    return dict(stopped=True, restored=t.get("restore"), restart=res.get("restart"))
+
+
+def trial_status():
+    t = (load_state().get("trial") or {})
+    if not t: return dict(active=False)
+    arm = t["arms"][t["idx"]] if t.get("active") else None
+    left = (t["arm_started"] + t["hours"] * 3600 - time.time()) if arm else None
+    return dict(active=t.get("active"), arm=arm, index=t.get("idx"), of=len(t.get("arms", [])), hours_each=t.get("hours"),
+                arm_left_h=round(left / 3600, 2) if left else None, added=t.get("added"), restore=t.get("restore"),
+                log=t.get("log", [])[-6:], results=f"{CONSOLE}/api/peerratio?hours=48 (settings[])")
+
+
 def main(argv):
     if not argv or argv[0] in ("get", "status"):
         print(json.dumps(get(), indent=2)); return 0
@@ -543,6 +635,12 @@ def main(argv):
         sys.exit("usage: cpu | cpu set <60|80|100>")
     if argv[0] == "journal-cap":
         print(json.dumps(journal_cap(argv[1] if len(argv) > 1 else 512), indent=2)); return 0
+    if argv[0] == "peers" and len(argv) > 1 and argv[1] == "trial":
+        sub = argv[2] if len(argv) > 2 else "status"
+        hrs = float(argv[argv.index("--hours") + 1]) if "--hours" in argv else 6.0
+        fn = {"start": lambda: trial_start(hrs), "stop": trial_stop, "tick": trial_tick, "status": trial_status}.get(sub)
+        if not fn: sys.exit("usage: peers trial start [--hours 6] | status | stop | tick")
+        print(json.dumps(fn(), indent=2, default=str)); return 0
     if argv[0] == "peers":
         if len(argv) == 1: print(json.dumps(peers_state(), indent=2)); return 0
         if argv[1] == "default": print(json.dumps(clear_peers("--restart" in argv), indent=2)); return 0

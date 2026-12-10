@@ -1,0 +1,7 @@
+[Unit]
+Description=BANKON peer trial — advance to the next peer-setting arm when its time is up (bankon-core-resources.py)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/bankon-tools/bankon-core-resources.py peers trial tick
+TimeoutStartSec=900

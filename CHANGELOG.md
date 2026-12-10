@@ -25,6 +25,9 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **Console: peer efficiency every minute** (`/api/peerratio`, settings compared), **block race** (`/api/blockrace` —
+  first announcer per block, connect time, tx/s), bounded **network map** log, **shred on exit** option (coreutils);
+  peer **trial** runner (five arms, manual start) and a 🌐 global profile — 256 stays the live maximum.
 - **₿TC.oracle — network speed & connection efficiency:** tip vs headers + connect rate, in/out split, per-peer
   rates and ping by direction, block data by direction, efficiency, optimal in : out (reciprocity).
 - **Geo Map, third iteration:** press-and-hold inflates into the world, double-click deflates (animated),
