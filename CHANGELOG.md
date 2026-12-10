@@ -25,6 +25,7 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **docs/log-monitoring.md:** where every log lives, safe bounded reads, each surface, a live watch, the common lines explained, the incidents, and best practice for removing networking information. Console exit option is now **keep (default) · delete · shred**; the node book counts as network detail.
 - **mempool accordion:** click opens · first double-click folds · double-click folded / hold / ⤴ → back to its tab; lowercase title.
 - **Chart desk:** peek zoom (hold · two-finger · pinch, springs back after release); paints 7× faster (decimation, cosmetic pens, cached layer — crosshair no longer stalls the app). **Time precision** setting: s · ms · µs.
 - **Mempool docks into the Node tab** (⤴ / double-click / hold returns it to its tab; double-click / hold its tab name docks it). **Oracle:** ₿ price on the hour (change, range, σ) from the shared feed; 🌍 GEOmap.oracle option.

@@ -1915,24 +1915,31 @@ app.get('/api/peerratio', (req, res) => {
 // coreutils shred(1) (Debian's own: -u unlink · -z final zero pass · -n N overwrite passes). Only at EXIT — the
 // logs keep measuring while the console runs. Setting persists in .hygiene.json; POST /api/hygiene/shred-on-exit.
 const HYG_FILE = join(__dir, '.hygiene.json');
-const _hyg = () => { try { return JSON.parse(readFileSync(HYG_FILE, 'utf8')); } catch { return { shredOnExit: false, passes: 3 }; } };
-const NET_DETAIL_FILES = () => [PEERMAP_FILE, PEERMAP_FILE + '.1', PEER_FILE, CENSUS_FILE].filter(f => existsSync(f));
+// onExit: 'keep' (default — bounded; the 48 h peer history is what the comparisons read) · 'delete' (plain unlink) ·
+// 'shred' (coreutils shred -u -z -n N). Older settings with shredOnExit:true read as 'shred'.
+const _hyg = () => { let h; try { h = JSON.parse(readFileSync(HYG_FILE, 'utf8')); } catch { h = {}; }
+  h.onExit = h.onExit || (h.shredOnExit ? 'shred' : 'keep'); h.passes = h.passes || 3; return h; };
+const NET_DETAIL_FILES = () => [PEERMAP_FILE, PEERMAP_FILE + '.1', PEER_FILE, CENSUS_FILE, BOOK_FILE].filter(f => existsSync(f));
 app.get('/api/hygiene/shred-on-exit', (req, res) => res.json({ ok: true, ..._hyg(), files: NET_DETAIL_FILES(), tool: 'coreutils shred(1)' }));
 app.post('/api/hygiene/shred-on-exit', (req, res) => {
   if (!NODE_CONTROL) return res.status(403).json({ ok: false, error: 'node control disabled' });
-  const h = { shredOnExit: req.body?.on === true, passes: Math.max(1, Math.min(35, Number(req.body?.passes) || 3)) };
+  const mode = ['keep', 'delete', 'shred'].includes(req.body?.mode) ? req.body.mode : (req.body?.on === true ? 'shred' : req.body?.on === false ? 'keep' : _hyg().onExit);
+  const h = { onExit: mode, shredOnExit: mode === 'shred', passes: Math.max(1, Math.min(35, Number(req.body?.passes) || 3)) };
   try { writeFileSync(HYG_FILE, JSON.stringify(h)); } catch (e) { return res.json({ ok: false, error: String(e.message) }); }
   res.json({ ok: true, ...h, files: NET_DETAIL_FILES() });
 });
 let _exiting = false;
 function _onExit(sig) {
   if (_exiting) return; _exiting = true;
-  try { _bookSave(); } catch {}
   const h = _hyg();
-  if (h.shredOnExit) {
+  if (h.onExit === 'keep') { try { _bookSave(); } catch {} }      // keep: the node book is saved, as before
+  if (h.onExit === 'shred' || h.onExit === 'delete') {
     for (const f of NET_DETAIL_FILES()) {
-      try { execFileSync('shred', ['-u', '-z', '-n', String(h.passes || 3), f], { timeout: 60000 }); console.log(`[hygiene] shred on exit: ${f}`); }
-      catch (e) { console.error(`[hygiene] shred failed ${f}: ${e.message}`); }
+      try {
+        if (h.onExit === 'shred') execFileSync('shred', ['-u', '-z', '-n', String(h.passes || 3), f], { timeout: 60000 });
+        else rmSync(f);
+        console.log(`[hygiene] ${h.onExit} on exit: ${f}`);
+      } catch (e) { console.error(`[hygiene] ${h.onExit} failed ${f}: ${e.message}`); }
     }
   }
   process.exit(0);

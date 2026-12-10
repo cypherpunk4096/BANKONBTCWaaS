@@ -147,6 +147,8 @@ is written into the managed block together with the dial level and wins over it.
 
 ## 🧹 Logs — bounded by the Console, mirrored nowhere
 
+*The full guide to reading the logs, and removing networking information, is [log-monitoring.md](log-monitoring.md).*
+
 Two things made the logs grow without bound on this host (found 2026-12-05):
 
 1. **`debug.log` is not bounded while `debug=net` is on.** Core's `shrinkdebugfile` only runs at

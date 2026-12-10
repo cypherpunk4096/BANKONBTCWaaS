@@ -34,6 +34,7 @@ New here? Start with **[../README.md](../README.md)** then **[../USAGE.md](../US
 | [origins.md](origins.md) | **Origins & lineage** — bankonme (founding vision) → … → cypherpunk2048; + [bankonme-archive.txt](bankonme-archive.txt) |
 | [security.md](security.md) | Non-custodial guarantees, auth, backups, offline client, **quantum posture — continued CP2048-QR compliance** |
 | [ICE.md](ICE.md) | **🧊 I.C.E.** — the TOOL: the wall between the network and the wallet (thermal scaling + RF AIRGAP + ufw), **netkeep + Wi-Fi handlers** (survey · band steer · roam · confirmed quality), the EtherApe integration to come, + the **blackICE** roadmap (🖤 blackICE the theme is unrelated) |
+| [log-monitoring.md](log-monitoring.md) | **Log monitoring** — where every log lives, the bounded-read rules, what each ₿ANKON surface shows, a live terminal watch, how to read the common lines, the December 2026 incidents, and best practice for removing networking information (delete by default, shred as the option) |
 | [operations.md](operations.md) | Launcher, systemd, monitoring, multi-node, pruning, bounded logs + hygiene, the **2026-12-09 peer/link incident** and why more peers did not speed the node (spinning-disk seek ceiling), peer efficiency, block race and the peer trial |
 | [testing.md](testing.md) | Sign / e2e / multisig / anchor test suites |
 | [waas-accuracy.md](waas-accuracy.md) | Accurate WaaS positioning — proven vs built vs gated vs future |
