@@ -447,3 +447,15 @@ and a false-positive path. The wall protects *you*; it never locks you out of yo
 ---
 
 *See also: [security.md](security.md) · [architecture.md](architecture.md) · [Console AIRGAP / node control → server.md](server.md) · [QT ICE tab → QTbankonQT.md](QTbankonQT.md).*
+
+### Evidence table — every row names its address or source (2026-12-11)
+The 📜 Connectivity evidence table's **addr / peer** column was blank ("—") or a bare peer number on most rows: half
+the trail is per-minute traffic samples (no peer), and Core's `disconnecting peer=N` line carries only the number.
+Now: rows are **newest first**; a **filter** (peers — default · samples · all, remembered) picks what to show; a
+disconnect's address is looked up by peer number from earlier trail events and the live peer list; samples say what
+they measure ("node total · 14 in", "Wi-Fi link · sample"). Fixed column widths (no resize-to-contents on 400 rows).
+Some disconnects stay without an address: connections that open and close between two polls (feelers, probes,
+short inbound attempts) are never in the live list, and Core writes peer IPs to `debug.log` only with `logips=1`.
+They are labelled "short-lived — Core logs IPs only with logips=1". Turning `logips=1` on would name them all — and
+put every peer IP in `debug.log` (see [log-monitoring.md](log-monitoring.md) §8 on removing networking information);
+that trade is yours.

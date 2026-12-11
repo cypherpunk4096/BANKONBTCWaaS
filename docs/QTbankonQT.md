@@ -325,3 +325,11 @@ Tab-by-tab, the current shipped behaviour:
   peer" and "data in". Peers without a map position: fill = direction, ring = network (onion amber · i2p teal · cjdns
   rose). The info line leads with "↗ out N · ↙ in M". Verified against `getpeerinfo`: 33 of 33 peers, 0 direction
   mismatches; live rates are per-peer byte-counter deltas every 5 s (sum matched Core's own hourly average).
+- **Flat map — drag to move, with wrap (2026-12-11).** Drag anywhere to pan, at any zoom; the view wraps endlessly
+  **east–west** (geographically true: the Pacific can sit in the middle, arcs run on across the date line) and
+  **north–south** (a straight repeat — over a real pole you come down the opposite meridian — so both pole seams are
+  marked "repeat, not geography"). The map is rendered once per redraw into the 8 tiles around it (measured 94 ms
+  incl. tiles); the centre re-anchors onto the real map at each edge, so there is no jump. Comets and hover/click run
+  on the real map. **Zoom and position now survive data refreshes** (before, every refresh re-fitted the view and left
+  the zoom counter wrong). Wheel = zoom · drag = pan · double-click = whole world, centred. flatearth (a disc) pans
+  within the disc, no wrap.

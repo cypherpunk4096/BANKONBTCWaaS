@@ -6017,9 +6017,16 @@ class IceTab(QtWidgets.QWidget):
         t.setStyleSheet("color:#F7931A;font-weight:700;border:0"); hd.addWidget(t, 1)
         self.ev_size = QtWidgets.QLabel("—"); self.ev_size.setStyleSheet("color:#5a6b7b;border:0"); hd.addWidget(self.ev_size)
         fl.addLayout(hd)
+        self.ev_filter = QtWidgets.QComboBox(); self.ev_filter.addItems(["peers — connects, inbound, drops, failures", "samples — node + Wi-Fi traffic", "all"])
+        self.ev_filter.setToolTip("Which evidence rows to show (newest first). Peer rows always name the address; "
+                                  "a disconnect's address is looked up from its peer number.")
+        self.ev_filter.setCurrentIndex(int(QtCore.QSettings("BANKON", "bankon-qt").value("ice/ev_filter", 0) or 0))
+        self.ev_filter.currentIndexChanged.connect(lambda i: (QtCore.QSettings("BANKON", "bankon-qt").setValue("ice/ev_filter", i), self._ev_refresh()))
+        hd.addWidget(self.ev_filter)
         self.ev = QtWidgets.QTableWidget(0, 4)
         self.ev.setHorizontalHeaderLabels(["time", "kind", "addr / peer", "detail"])
         self.ev.horizontalHeader().setStretchLastSection(True); self.ev.verticalHeader().setVisible(False)
+        for _c, _w in ((0, 118), (1, 82), (2, 290)): self.ev.setColumnWidth(_c, _w)   # fixed widths — never resize-to-contents on rows (HD 3000)
         self.ev.setEditTriggers(QtWidgets.QTableWidget.NoEditTriggers); self.ev.setMaximumHeight(230)
         self.ev.setStyleSheet("font-family:monospace;font-size:11px")
         fl.addWidget(self.ev)
@@ -6169,17 +6176,35 @@ class IceTab(QtWidgets.QWidget):
                 self.ev_status.setText(f"{head}tx {txid[:16]}… seen, 0 conf — following on local node")
         else:
             self.ev_status.setText(f"{head}tx {txid[:16]}… broadcast — not yet visible to local node")
+    PEER_KINDS = ("connected", "inbound", "disconnect", "failed", "banned", "misbehaving", "timeout")
+    def _ev_who(self, e, ids):
+        """The addr / peer cell — never blank: peer rows name the address (a disconnect's is looked up by peer number from
+        earlier events or the live peer list); sample rows say what they measure."""
+        a, pid, k = e.get("addr") or "", str(e.get("peer") or ""), e.get("kind", "")
+        if not a and pid: a = ids.get(pid, "")
+        if a or pid: return f"{a or '(short-lived — Core logs IPs only with logips=1)'}" + (f"  · #{pid}" if pid else "")
+        if k == "net": return f"node total · {e.get('peersIn', '?')} in"
+        if k == "ice-net": return f"Wi-Fi link · {e.get('event', 'sample')}"
+        return "—"
     def _ev_refresh(self):
         from services import history_service as H
-        recs = H.read_recent(400)
-        self.ev.setRowCount(len(recs))
+        recs = H.read_recent(1500)
+        ids = {str(p.get("id")): p.get("addr", "") for p in (self._peers or [])}          # live peers
+        for e in recs:                                                                      # + every peer the trail has named
+            if e.get("peer") and e.get("addr"): ids.setdefault(str(e["peer"]), e["addr"])
+        mode = self.ev_filter.currentIndex()
+        if mode == 0: recs = [e for e in recs if e.get("kind") in self.PEER_KINDS or e.get("addr") or e.get("peer")]
+        elif mode == 1: recs = [e for e in recs if e.get("kind") in ("net", "ice-net")]
+        recs = recs[:400]                                                                   # read_recent is newest first
+        self.ev.setUpdatesEnabled(False); self.ev.setRowCount(len(recs))
         for r, e in enumerate(recs):
-            cells = [e.get("ts", "")[-14:], e.get("kind", ""), e.get("addr", "") or e.get("peer", "") or "—",
+            cells = [e.get("ts", "")[-14:], e.get("kind", ""), self._ev_who(e, ids),
                      ", ".join(f"{k}={v}" for k, v in e.items() if k not in ("ts", "kind", "addr", "peer"))[:120]]
             for c, val in enumerate(cells):
                 self.ev.setItem(r, c, QtWidgets.QTableWidgetItem(str(val)))
-        self.ev.resizeColumnsToContents()
-        self.ev_size.setText(f"{fmt_bytes(H.size_bytes())} on disk")
+        self.ev.setUpdatesEnabled(True)
+        named = sum(1 for e in recs if self._ev_who(e, ids) not in ("—",) and "logips" not in self._ev_who(e, ids))
+        self.ev_size.setText(f"{fmt_bytes(H.size_bytes())} on disk · {len(recs)} rows, {named} with an address or source")
     def _ev_export(self, fmt):
         from services import history_service as H
         recs = H.read_recent(5000)

@@ -1017,9 +1017,12 @@ class GeoMapTab(QtWidgets.QWidget):
         self.scene = QtWidgets.QGraphicsScene(); self.view = QtWidgets.QGraphicsView(self.scene)
         self.view.setRenderHint(QtGui.QPainter.Antialiasing)
         self.view.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorUnderMouse)
-        self.view.setDragMode(QtWidgets.QGraphicsView.ScrollHandDrag)     # zoomed in → drag to pan
-        self.view.viewport().installEventFilter(self)                     # wheel = zoom (LOD follows)
+        self.view.setDragMode(QtWidgets.QGraphicsView.NoDrag)            # our own drag: pan with WRAP (see eventFilter)
+        self.view.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff); self.view.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.view.viewport().installEventFilter(self)                     # wheel = zoom (LOD follows) · drag = pan
+        self.view.viewport().setCursor(QtCore.Qt.OpenHandCursor)
         self._vscale = 1.0; self._lod = {"utc": [], "cities": []}
+        self._pan = None; self._pan_press = None; self._panning = False; self._tiles = []; self._disc_rect = QtCore.QRectF(0, 0, 1, 1)
         self.view.setStyleSheet("background:#05080d;border:2px solid #00BFFF;border-radius:8px")
         self.advanced = AdvancedGeoWidget(self._my_latlon, lambda: self._peers)
         self.stack = QtWidgets.QStackedWidget(); self.stack.addWidget(self.globe); self.stack.addWidget(self.view); self.stack.addWidget(self.advanced)
@@ -1186,6 +1189,7 @@ class GeoMapTab(QtWidgets.QWidget):
     def _on_proj(self, i):
         self.projmode = "flatearth" if i == 1 else "plate"
         self._bg = None                        # projection changed → rebuild background
+        self._pan = None; self._vscale = 1.0
         self.stack.setCurrentIndex(1)          # show the flat map so the change is visible
         self.toggle.setText("🌐 Globe")
         self._redraw()
@@ -1281,12 +1285,35 @@ class GeoMapTab(QtWidgets.QWidget):
     def eventFilter(self, obj, ev):
         if obj is getattr(self, "stack", None) and ev.type() == QtCore.QEvent.Resize:
             self._place_overlays()
+        elif obj is self.view.viewport() and ev.type() == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
+            self._pan_press = (ev.position(), self.view.mapToScene(self.view.viewport().rect().center())); self._panning = False
+            return False                                                  # items still get their clicks
+        elif obj is self.view.viewport() and ev.type() == QtCore.QEvent.MouseMove and self._pan_press is not None:
+            p0, c0 = self._pan_press
+            if not self._panning and (ev.position() - p0).manhattanLength() < 4: return False
+            self._panning = True; self.view.viewport().setCursor(QtCore.Qt.ClosedHandCursor)
+            t = self.view.transform(); sx, sy = t.m11() or 1.0, t.m22() or 1.0
+            c = QtCore.QPointF(c0.x() - (ev.position().x() - p0.x()) / sx, c0.y() - (ev.position().y() - p0.y()) / sy)
+            w = self._wrap_center(c)
+            if w != c:                                                    # crossed an edge: re-anchor the drag on the real map
+                self._pan_press = (ev.position(), w); c = w
+            self._pan = c; self.view.centerOn(c)
+            return True
+        elif obj is self.view.viewport() and ev.type() == QtCore.QEvent.MouseButtonRelease and self._pan_press is not None:
+            was = self._panning; self._pan_press = None; self._panning = False
+            self.view.viewport().setCursor(QtCore.Qt.OpenHandCursor)
+            return was
+        elif obj is self.view.viewport() and ev.type() == QtCore.QEvent.MouseButtonDblClick:
+            self._pan = None; self._vscale = 1.0; self._fit_keep()         # double-click = the whole world, centred
+            return True
         elif obj is self.view.viewport() and ev.type() == QtCore.QEvent.Wheel:
             d = ev.angleDelta().y()
             if d:
                 ns = max(1.0, min(8.0, self._vscale * (1.15 if d > 0 else 1 / 1.15)))
                 if ns != self._vscale:
                     self.view.scale(ns / self._vscale, ns / self._vscale); self._vscale = ns
+                    c = self._wrap_center(self.view.mapToScene(self.view.viewport().rect().center()))
+                    self._pan = c; self.view.centerOn(c)
                     self._apply_lod()
             return True
         return super().eventFilter(obj, ev)
@@ -1883,7 +1910,7 @@ class GeoMapTab(QtWidgets.QWidget):
             x, y = self.proj(nd["lon"], nd["lat"]); qp.drawEllipse(QtCore.QPointF(x, y), 1.5, 1.5)
     def _redraw(self):
         from collections import Counter
-        self.scene.clear(); self._fanim = []; self._flows = []
+        self.scene.clear(); self._fanim = []; self._flows = []; self._tiles = []
         if self._bg is None or self._bg_n != len(self._net):
             self._build_bg()
         self.scene.addPixmap(self._bg)
@@ -2101,7 +2128,9 @@ class GeoMapTab(QtWidgets.QWidget):
                 self.scene.setSceneRect(cx - m, cy - m - 4, 2 * m, 2 * m + band + 8)
         else:
             self.scene.setSceneRect(0, 0, self.W, self.H)
-        self.view.fitInView(self.scene.sceneRect(), QtCore.Qt.KeepAspectRatio)
+        if self.projmode != "flatearth":
+            self._build_wrap_tiles()                                     # 8 copies around the map → endless drag
+        self._fit_keep()
         net_age = network_asof()
         net_when = (self._tzfmt(net_age) + f" {self.tz_box.currentText()}") if net_age else "—"
         # honest accuracy statement for the whole picture: median GeoLite2 radius of what's drawn
@@ -2145,9 +2174,42 @@ class GeoMapTab(QtWidgets.QWidget):
             _gw.my_tip = self.globe.my_tip
             _gw.set_data(list(self.globe._nodes), gpeers, my)
         self._update_nodeinfo()                 # 🏠 overlay rides the same truth
+    def _content_rect(self):
+        return QtCore.QRectF(0, 0, self.W, self.H) if self.projmode != "flatearth" else self._disc_rect
+    def _fit_keep(self):
+        """Fit the map to the view, then RE-APPLY the user's zoom and centre — a data refresh never throws them away."""
+        if self.projmode == "flatearth": self._disc_rect = self.scene.sceneRect()
+        self.view.resetTransform()
+        self.view.fitInView(self._content_rect(), QtCore.Qt.KeepAspectRatio)
+        if self._vscale != 1.0: self.view.scale(self._vscale, self._vscale)
+        self.view.centerOn(self._pan if self._pan is not None else self._content_rect().center())
+        self._apply_lod()
+    def _build_wrap_tiles(self):
+        """WRAP: the map (with every peer, arc and label as drawn now) is rendered once and placed in the 8 tiles around
+        it. East–west is geographically true (longitude repeats). North–south is a straight REPEAT — over a real pole
+        you come down the opposite meridian — so the seams are marked and labelled."""
+        W, H = int(self.W), int(self.H)
+        pm = QtGui.QPixmap(W, H); pm.fill(QtGui.QColor("#071019"))
+        qp = QtGui.QPainter(pm); qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        self.scene.render(qp, QtCore.QRectF(0, 0, W, H), QtCore.QRectF(0, 0, W, H)); qp.end()
+        self._tiles = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if dx == 0 and dy == 0: continue
+                it = self.scene.addPixmap(pm); it.setPos(dx * W, dy * H); it.setZValue(-2); self._tiles.append(it)
+        pen = QtGui.QPen(QtGui.QColor(0, 191, 255, 90), 1.2, QtCore.Qt.DashLine); pen.setCosmetic(True)
+        for y, tag in ((0, "▲ N pole seam — repeat, not geography"), (H, "▼ S pole seam — repeat, not geography")):
+            ln = self.scene.addLine(-W, y, 2 * W, y, pen); ln.setZValue(5); self._tiles.append(ln)
+            for x in (-W, 0, W):
+                t = self.scene.addSimpleText(tag); t.setBrush(QtGui.QColor(0, 191, 255, 150)); t.setPos(x + 8, y + 2); t.setZValue(5)
+                t.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations, True); self._tiles.append(t)
+        self.scene.setSceneRect(-W, -H, 3 * W, 3 * H)
+    def _wrap_center(self, c):
+        if self.projmode == "flatearth":                                  # a disc has no wrap: keep it in view
+            r = self._content_rect(); return QtCore.QPointF(min(max(c.x(), r.left()), r.right()), min(max(c.y(), r.top()), r.bottom()))
+        return QtCore.QPointF(c.x() % self.W, c.y() % self.H)
     def resizeEvent(self, e):
         if self.scene.sceneRect().width():
-            self.view.fitInView(self.scene.sceneRect(), QtCore.Qt.KeepAspectRatio)
-            self._vscale = 1.0; self._apply_lod()
+            self._fit_keep()
         self._place_overlays()
         super().resizeEvent(e)
