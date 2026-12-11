@@ -66,3 +66,4 @@ bankonos/enclave/iso/
 **/_stage/
 **/_lb/
 **/*.apkovl.tar.gz
+bankon-qt/boot/

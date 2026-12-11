@@ -25,6 +25,9 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **🔬 Single-connection test (₿TC.oracle):** 1 in · 1 out — speed, ping, busiest messages, great-circle bearing + distance, all at 18 dp (mpmath; GeoIP radius stated).
+- **Launcher docking:** double-click the title = small mode docked + directions; drag-and-drop to footer · under (full width, widen to the screen edge) · left · right · top; ⇲ diagonal corner resize.
+- **Launcher ↔ console:** sticky ⚓ DOCK (follows moves/resizes, drag away to undock, remembered); 🖥 + console on the brightness↔blackness slider (opacity floor 40 %); readable right-click menus; live bankon.log with its age; one launcher and one console at a time; the app keeps its own successful-boot record (boot/last-good-boot.log, 5 kept).
 - **🖤 blackICE opens the I.C.E. overview:** 15 high-contrast frosted tiles (link, radio, gateway, drops as events, peers, networks, reachability, latency, bandwidth, tip, announce→tip, netkeep, CPU, wall, evidence) + one verdict.
 - **📡 Net Log shows its data:** routine link samples out, disconnects filled from the peer's own connect event, fixed widths.
 - **I.C.E. evidence table:** every row names its address or source (disconnects looked up by peer number, samples labelled), newest first, peers · samples · all filter.

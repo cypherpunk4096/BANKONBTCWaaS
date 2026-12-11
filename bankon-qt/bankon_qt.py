@@ -4140,6 +4140,16 @@ class OracleTab(QtWidgets.QWidget):
         self.geo_chk.toggled.connect(self._geo_oracle); v.addWidget(self.geo_chk)
         self.geo_box = QtWidgets.QVBoxLayout(); v.addLayout(self.geo_box); self._geo_w = None
         QtCore.QTimer.singleShot(0, lambda: self._geo_oracle(self.geo_chk.isChecked()))
+        sc = QtWidgets.QHBoxLayout()
+        self.sc_btn = QtWidgets.QPushButton("🔬 single-connection test — 1 in · 1 out")
+        self.sc_btn.setToolTip("Measures ONE inbound and ONE outbound connection on their own for 20 s: ▼/▲ bytes per second from "
+                               "Core's per-peer counters, ping and minimum ping, the busiest messages, and the great-circle "
+                               "bearing + distance from this node to the peer — all at 18 decimal places (ROUND_HALF_UP).\n"
+                               "Precision ≠ accuracy: the arithmetic is exact; the positions are GeoIP (radius shown). "
+                               "Tor/I2P peers have no position, so no bearing. Read-only RPC.")
+        self.sc_btn.clicked.connect(self._single_conn); sc.addWidget(self.sc_btn)
+        self.sc_secs = QtWidgets.QSpinBox(); self.sc_secs.setRange(5, 120); self.sc_secs.setValue(20); self.sc_secs.setSuffix(" s")
+        self.sc_secs.setToolTip("sampling window"); sc.addWidget(self.sc_secs); sc.addStretch(1); v.addLayout(sc)
         outer.addWidget(frame, 1)
         # QUADRANTS: with the frame's mesh|stats split above, the two panels below complete a
         # 2×2 oracle — Q1 mesh · Q2 statistics · Q3 🔬 block science (current running block,
@@ -4540,6 +4550,56 @@ class OracleTab(QtWidgets.QWidget):
         lab.setToolTip("headers − blocks from getblockchaininfo: blocks the network has announced that this node has not "
                        "connected yet. The connect rate is measured from this node's own tip over the last hour. When "
                        "blocks are already downloaded but connect slowly, the limit is validation (disk / CPU), not peers.")
+    def _single_conn(self):
+        from services import single_conn as SC
+        secs = self.sc_secs.value(); self.sc_btn.setEnabled(False); self.sc_btn.setText(f"🔬 measuring for {secs} s…")
+        def _done(r):
+            self.sc_btn.setEnabled(True); self.sc_btn.setText("🔬 single-connection test — 1 in · 1 out")
+            dlg = QtWidgets.QDialog(self); dlg.setWindowTitle("🔬 single-connection test — 1 in · 1 out (18 dp)"); dlg.resize(900, 620)
+            lay = QtWidgets.QVBoxLayout(dlg)
+            me = r.get("me") or {}
+            head = QtWidgets.QLabel(f"<b>{r['at']}</b> · window {r['seconds']} s · this node: "
+                                    + (f"{me.get('city') or '?'}, {me.get('country') or '?'} ({me.get('lat')}, {me.get('lon')}) ±{me.get('geoip_radius_km')} km · {me.get('source')}" if me else "position unknown"))
+            head.setWordWrap(True); lay.addWidget(head)
+            rows = [("connection", "id", "#"), ("address", "addr", ""), ("network · type", None, ""), ("client · transport", None, ""),
+                    ("▼ received B/s", "recv_Bps", ""), ("▲ sent B/s", "sent_Bps", ""), ("⇅ total B/s", "total_Bps", ""),
+                    ("bytes ▼ / ▲ in window", None, ""), ("ping ms (last)", "ping_ms", ""), ("ping ms (mean)", "ping_mean_ms", ""),
+                    ("min ping ms", "minping_ms", ""), ("connected s", "connected_s", ""), ("window s", "window_s", ""),
+                    ("bearing ° (true north)", "bearing_deg", ""), ("distance km", "distance_km", ""), ("peer position", None, ""),
+                    ("accuracy", None, ""), ("busiest messages", None, "")]
+            t = QtWidgets.QTableWidget(len(rows), 2); t.setHorizontalHeaderLabels(["↗ 1 out", "↙ 1 in"])
+            t.setVerticalHeaderLabels([x[0] for x in rows]); t.horizontalHeader().setStretchLastSection(True)
+            t.setColumnWidth(0, 330); t.setStyleSheet("font-family:monospace")
+            for c, k in enumerate(("out", "in")):
+                e = r["connections"].get(k, {})
+                for i, (lab, key, pre) in enumerate(rows):
+                    if key: val = (pre + str(e.get(key))) if e.get(key) is not None else "—"
+                    elif lab.startswith("network"): val = f"{e.get('network', '—')} · {e.get('type', '—')}"
+                    elif lab.startswith("client"): val = f"{e.get('client', '—')} · {e.get('transport', '—')}"
+                    elif lab.startswith("bytes"): val = f"{e.get('recv_bytes', '—')} / {e.get('sent_bytes', '—')}"
+                    elif lab.startswith("peer position"): val = (f"{e.get('peer_place')} ({e.get('peer_lat')}, {e.get('peer_lon')}) ±{e.get('peer_geoip_radius_km')} km" if e.get("peer_lat") else "—")
+                    elif lab == "accuracy": val = e.get("accuracy_note") or e.get("bearing_note") or e.get("note") or "—"
+                    else: val = " · ".join(f"{m} {b}" for m, b in (e.get("top_messages") or {}).items()) or "—"
+                    it = QtWidgets.QTableWidgetItem(val); it.setToolTip(val); t.setItem(i, c, it)
+            lay.addWidget(t, 1)
+            note = QtWidgets.QLabel("Speeds are Core's per-peer byte counters over the window (monotonic clock). Bearing = initial great-circle "
+                                    "azimuth, distance = haversine on a 6,371.0088 km sphere, both from mpmath at 40 digits, shown at 18 dp "
+                                    "ROUND_HALF_UP. CLI: python3 -m services.single_conn 20")
+            note.setWordWrap(True); note.setStyleSheet("color:#8aa0b4"); lay.addWidget(note)
+            bb = QtWidgets.QHBoxLayout(); cp = QtWidgets.QPushButton("⧉ copy JSON")
+            cp.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(json.dumps(r, indent=2, ensure_ascii=False)))
+            bb.addWidget(cp); bb.addStretch(1); cl = QtWidgets.QPushButton("close"); cl.clicked.connect(dlg.accept); bb.addWidget(cl); lay.addLayout(bb)
+            try:
+                from services import history_service as H
+                H.append("single-conn", out=r["connections"].get("out", {}).get("addr"), inn=r["connections"].get("in", {}).get("addr"),
+                         out_Bps=r["connections"].get("out", {}).get("total_Bps"), in_Bps=r["connections"].get("in", {}).get("total_Bps"),
+                         bearing=r["connections"].get("out", {}).get("bearing_deg"))
+            except Exception: pass
+            dlg.show()
+        def _fail(e):
+            self.sc_btn.setEnabled(True); self.sc_btn.setText("🔬 single-connection test — 1 in · 1 out")
+            QtWidgets.QMessageBox.warning(self, "single-connection test", f"could not measure: {e}")
+        spawn_fn(lambda: SC.measure(secs), _done, _fail)
     def _geo_oracle(self, on):
         QtCore.QSettings("BANKON", "bankon-qt").setValue("oracle/geo", "true" if on else "false")
         if self._geo_w is not None:
@@ -8754,12 +8814,75 @@ def apply_theme(mode):
             app.setStyleSheet(QSS)
         if win: win.setWindowOpacity(1.0)
 
+# ── ONE ₿ANKON at a time ─────────────────────────────────────────────────────────────────────────────────────
+# A lock file decides; the running copy listens on a local socket, so a second launch just brings it to the front.
+SINGLE_NAME = "bankon-qt-" + str(os.getuid())
+def single_instance(app):
+    """True = we are the one. False = another ₿ANKON is running — it has been asked to come forward."""
+    from PySide6 import QtNetwork
+    run = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.RuntimeLocation) or QtCore.QDir.tempPath()
+    app._bankon_lock = QtCore.QLockFile(os.path.join(run, SINGLE_NAME + ".lock"))
+    app._bankon_lock.setStaleLockTime(0)                    # a crashed copy's lock is detected by pid, never by age
+    if app._bankon_lock.tryLock(150):
+        QtNetwork.QLocalServer.removeServer(SINGLE_NAME)
+        srv = QtNetwork.QLocalServer(app); srv.listen(SINGLE_NAME); app._bankon_srv = srv
+        return True
+    sock = QtNetwork.QLocalSocket(); sock.connectToServer(SINGLE_NAME)
+    if sock.waitForConnected(1500):
+        sock.write(b"raise\n"); sock.flush(); sock.waitForBytesWritten(1000); sock.disconnectFromServer()
+    print(f"₿ANKON is already running (lock {app._bankon_lock.fileName()}) — brought it to the front; this copy exits.", flush=True)
+    return False
+def bind_raise(app, win):
+    srv = getattr(app, "_bankon_srv", None)
+    if srv is None: return
+    def _on():
+        c = srv.nextPendingConnection()
+        if c: c.readyRead.connect(lambda c=c: (c.readAll(), c.deleteLater()))
+        win.showNormal(); win.raise_(); win.activateWindow()
+    srv.newConnection.connect(_on)
+
+# ── a record of each SUCCESSFUL boot, kept by ₿ANKON itself ───────────────────────────────────────────────────
+BOOT_DIR = Path(__file__).resolve().parent / "boot"
+def record_boot(win, t0):
+    """~25 s after start: if the window is up and the node answers, keep this boot — its section of bankon.log plus a
+    summary — as boot/boot-<time>.log and boot/last-good-boot.log (newest 5 kept). All I/O off the UI thread."""
+    title, ntabs = win.windowTitle(), win.tabs.count()
+    def _work():
+        bci = rpc("getblockchaininfo", timeout=15) or {}
+        if not bci.get("blocks"): raise RuntimeError("node not answering yet")
+        ni = rpc("getnetworkinfo", timeout=10) or {}
+        BOOT_DIR.mkdir(exist_ok=True)
+        logf = BOOT_DIR.parent / "bankon.log"; section = ""
+        if logf.exists():
+            with open(logf, "rb") as f:
+                f.seek(0, 2); n = f.tell(); f.seek(max(0, n - 262144)); tail = f.read().decode("utf-8", "replace")
+            i = tail.rfind("▶ ₿ANKON started"); section = tail[i:] if i >= 0 else tail[-20000:]
+        try: rev = subprocess.run(["git", "-C", str(BOOT_DIR.parent.parent), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=5).stdout.strip()
+        except Exception: rev = "?"
+        body = (f"✓ ₿ANKON boot OK — {time.strftime('%Y-%m-%d %H:%M:%S %Z')} · pid {os.getpid()} · commit {rev}\n"
+                f"  ready in {time.monotonic() - t0:.1f} s · window '{title}' · {ntabs} tabs\n"
+                f"  node: height {bci.get('blocks', 0):,} · headers {bci.get('headers', 0):,} · "
+                f"peers {ni.get('connections_out', '?')} out / {ni.get('connections_in', '?')} in\n"
+                f"  console: {os.environ.get('BANKON_CONSOLE_URL', 'http://127.0.0.1:8090')}\n"
+                f"── this boot's section of bankon.log ──\n{section}")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        (BOOT_DIR / f"boot-{stamp}.log").write_text(body); (BOOT_DIR / "last-good-boot.log").write_text(body)
+        for old in sorted(BOOT_DIR.glob("boot-*.log"))[:-5]: old.unlink()
+        return str(BOOT_DIR / "last-good-boot.log")
+    def _check():
+        if win.isVisible():
+            spawn_fn(_work, lambda path: print(f"✓ boot recorded → {path}", flush=True),
+                     lambda e: print(f"boot record skipped: {e}", flush=True))
+    QtCore.QTimer.singleShot(25_000, _check)
+
 if __name__ == "__main__":
     app = QtWidgets.QApplication(sys.argv); app.setStyle("Fusion")
+    if not single_instance(app): sys.exit(0)
     app.setFont(QtGui.QFont("DejaVu Sans", 10))          # crisp verified-installed face (no Inter/JetBrains on host)
     app.setStyleSheet(QSS)
     app.aboutToQuit.connect(shutdown_workers)   # wait for live threads → clean exit
     app.applicationStateChanged.connect(                      # unfocused → animations at ¼ rate
         lambda st: anim_retune(active=(st == QtCore.Qt.ApplicationActive)))
     start_profiler()                                          # only with BANKON_QT_PROFILE=/path
-    w = Main(); w.show(); sys.exit(app.exec())
+    _t0 = time.monotonic()
+    w = Main(); w.show(); bind_raise(app, w); record_boot(w, _t0); sys.exit(app.exec())

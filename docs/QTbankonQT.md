@@ -341,3 +341,23 @@ Tab-by-tab, the current shipped behaviour:
 - **📡 Net Log shows its data (2026-12-11).** Routine Wi-Fi link samples no longer flood the table (link changes stay);
   disconnects borrow role/transport/client/network/address from the peer's own connect event; short-lived peers are
   labelled; fixed column widths (render 49 → 23 ms). See [ICE.md](ICE.md).
+- **One ₿ANKON at a time (2026-12-11).** The app takes a lock (`$XDG_RUNTIME_DIR/bankon-qt-<uid>.lock`) and listens on
+  a local socket; a second launch — desktop icon, launcher START, a script — brings the running window to the front and
+  exits. The launcher does the same (flock). Found while testing: a copy started by the launcher's START and one started
+  from a script were running side by side; the guard now makes that impossible on every route.
+- **Its own boot record.** ~25 s after start, once the window is up and the node answers, the app writes
+  `bankon-qt/boot/last-good-boot.log` (and `boot-<time>.log`, newest 5 kept): time, pid, commit, ready-in seconds, tab
+  count, node height/headers, peers out/in, Console URL, and this boot's section of `bankon.log`. All off the UI
+  thread; git-ignored.
+- **`bankon.log` is always written.** `bankon-qt.sh` appends the app's output (unbuffered) to `bankon-qt/bankon.log`
+  whenever it is not on a terminal, with a "▶ ₿ANKON started" header; bounded (over 5 MB → newest 1 MB).
+- **🔬 Single-connection test — 1 in · 1 out (₿TC.oracle, 2026-12-11).** Measures one inbound and one outbound
+  connection on their own over a window (default 20 s): ▼/▲ bytes per second from Core's per-peer counters, ping /
+  mean / minimum, the busiest message types, and the great-circle **bearing** (initial azimuth from true north) and
+  **distance** (haversine, 6,371.0088 km sphere) from this node to the peer — mpmath at 40 digits, every figure at
+  **18 dp ROUND_HALF_UP**. It picks a geolocatable clearnet peer when one exists (so it has a bearing), then the lowest
+  ping. **Precision ≠ accuracy:** the arithmetic is exact; positions are GeoLite2 (radius shown, e.g. ±5 km here,
+  ±10 km for the peer); Core's ping arrives as a float (~17 significant digits); Tor/I2P peers have no position, so no
+  bearing. Check: London → Paris = 148.1156…° · 343.5565… km. First run: outbound 66.182.198.25 (Fort Worth) — bearing
+  131.344032717918434440°, 2,400.988283402481456326 km; inbound a Tor peer (all inbound is Tor/I2P until the router
+  forward). Results: dialog + ⧉ copy JSON + a `single-conn` row in `.history`. CLI: `python3 -m services.single_conn 20`.

@@ -24,4 +24,14 @@ fi
 # LIBGL_ALWAYS_SOFTWARE=1 or QT_XCB_FORCE_SOFTWARE_OPENGL=1 — on this HD 3000 they
 # force a GL path that hangs and the window never appears (verified June 2026).
 export QT_OPENGL=software
-exec python3 "$HERE/bankon-qt/bankon_qt.py" "$@"
+# Not on a terminal (desktop icon, launcher, a script)? → the ₿ANKON log the launcher shows: bankon-qt/bankon.log.
+# Appended with a start header; bounded (over 5 MB it keeps the newest 1 MB) — a log never grows without end.
+if [ ! -t 1 ]; then
+  LOGF="$HERE/bankon-qt/bankon.log"
+  if [ -f "$LOGF" ] && [ "$(stat -c %s "$LOGF" 2>/dev/null || echo 0)" -gt 5242880 ]; then
+    tail -c 1048576 "$LOGF" > "$LOGF.tmp" 2>/dev/null && mv -f "$LOGF.tmp" "$LOGF"
+  fi
+  { echo; echo "▶ ₿ANKON started $(date '+%Y-%m-%d %H:%M:%S %Z') — pid $$ · software rendering"; } >> "$LOGF"
+  exec >> "$LOGF" 2>&1
+fi
+exec python3 -u "$HERE/bankon-qt/bankon_qt.py" "$@"

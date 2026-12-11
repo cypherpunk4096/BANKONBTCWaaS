@@ -7,6 +7,7 @@ import json
 import shutil
 import signal
 import subprocess
+import time
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -21,6 +22,16 @@ CSS = b"""
 decoration { border-radius: 12px; }   /* bottom corners rounded like the top */
 window { background-color: #0e1116; }
 label { color: #e6edf3; }
+/* right-click / context menus and popovers: the global light label colour above made them white-on-white */
+menu, .menu, .context-menu, popover, popover.background { background-color: #121a24; color: #e6edf3;
+  border: 1px solid #14405c; }
+menu menuitem, .context-menu menuitem, popover modelbutton { padding: 4px 12px; color: #e6edf3; }
+menu menuitem label, .context-menu menuitem label, popover label { color: #e6edf3; }
+menu menuitem:hover, .context-menu menuitem:hover, popover modelbutton:hover { background-color: #1d4a6b; }
+menu menuitem:hover label, .context-menu menuitem:hover label { color: #ffffff; }
+menu menuitem:disabled label, .context-menu menuitem:disabled label { color: #6b7b8b; }
+menu separator, .context-menu separator { background-color: #14405c; min-height: 1px; }
+menu accelerator { color: #8aa0b4; }
 /* log-opacity slider: bitcoin-orange fill, raised round knob with depth */
 scale.logfx trough { background-color: #1a2230; border: 1px solid #14405c; border-radius: 6px; min-height: 10px; }
 scale.logfx highlight { background-color: #F7931A; border-radius: 6px;
@@ -147,7 +158,11 @@ class Launcher:
         title = Gtk.Label()
         title.set_markup(f"<b><span foreground='{ORANGE}'>₿ANKON ₿TC</span></b> — "
                          f"the wallet you can <span foreground='{ORANGE}'>₿ANKON</span>")
-        box.pack_start(title, False, False, 0)
+        tbox = Gtk.EventBox(); tbox.add(title); tbox.set_above_child(False)
+        tbox.set_tooltip_text("Double-click: dock onto the console in small mode (and the docking directions) · double-click again: undock")
+        tbox.connect("button-press-event", self._title_click)
+        box.pack_start(tbox, False, False, 0)
+        self._title_widget = title
 
         # START button with ✖ close INSIDE it; the red STOP sits OUTSIDE, right-adjacent,
         # at 1/7 of START's width. Both appear when ₿ANKON starts and persist while it runs.
@@ -216,11 +231,20 @@ class Launcher:
         self.fxrow.pack_start(Gtk.Label(label="🔅"), False, False, 0)
         self.logfx = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 20, 100, 5)
         self.logfx.set_value(100); self.logfx.set_draw_value(True); self.logfx.set_value_pos(Gtk.PositionType.RIGHT)
-        self.logfx.set_tooltip_text("Log opacity + brightness — slide left to fade the log panels")
+        self.logfx.set_tooltip_text("🔆 brightness ↔ 🌑 blackness — toward black the log panels dim AND turn transparent.\n"
+                                    "Starts at 100 % brightness. With 🖥 + console on, the ₿ANKON console window follows\n"
+                                    "(its opacity never goes below 40 %, so it cannot vanish).")
         self.logfx.get_style_context().add_class("logfx")
         self.logfx.connect("value-changed", self._apply_logfx)
         self.fxrow.pack_start(self.logfx, True, True, 0)
         self.fxrow.pack_start(Gtk.Label(label="🔆"), False, False, 0)
+        self.fx_console = Gtk.CheckButton(label="🖥 + console")
+        self.fx_console.set_tooltip_text("Apply this brightness ↔ blackness setting to the ₿ANKON console window too "
+                                         "(window opacity, floor 40 %). Off = the console back to fully opaque. Remembered.")
+        self.fx_console.set_active(bool(self._prefs().get("fx_console", False)))
+        self.fx_console.connect("toggled", self._on_fx_console)
+        self.fxrow.pack_start(self.fx_console, False, False, 0)
+        self._fx_wid = None; self._fx_tid = None
         box.pack_start(self.fxrow, False, False, 0)
 
         # ⚙ CORE RESOURCES — one dial for how much of this machine ₿itcoin Core may use.
@@ -250,8 +274,9 @@ class Launcher:
 
         # DOCK / CALL — window choreography between the ₿UTTON and the Overview
         self.wmrow = Gtk.Box(spacing=6)
-        dk = Gtk.Button(label="⚓ DOCK")
-        dk.set_tooltip_text("Click: park on the console's footer · Hold: console behind")
+        dk = self.dock_btn = Gtk.Button(label="⚓ DOCK")
+        dk.set_tooltip_text("Click: DOCK to the console's footer and STAY docked — the ₿UTTON follows the console as it moves "
+                            "or resizes · click again (⚓ DOCKED) or drag the ₿UTTON away to undock · Hold: console behind. Remembered.")
         dk.get_style_context().add_class("logmini")
         # two-mode gesture: short click vs press-and-hold (≥550 ms) — handled on press/release
         dk.connect("pressed", self._dock_pressed)
@@ -283,6 +308,14 @@ class Launcher:
         cpr.set_markup("<span foreground='#5a6b7b' size='8000'>© 2026 ₿ANKON — all rights preserved</span>")
         box.pack_end(cpr, False, False, 0)
 
+        grip_row = Gtk.Box(); grip_row.pack_start(Gtk.Label(), True, True, 0)
+        grip = Gtk.EventBox(); gl = Gtk.Label(); gl.set_markup("<span foreground='#5a6b7b' size='13000'>⇲</span>"); grip.add(gl)
+        grip.set_tooltip_text("Pull this corner diagonally: width AND height together (under-dock keeps your size; widen to the screen edge)")
+        grip.connect("realize", lambda g: g.get_window().set_cursor(Gdk.Cursor.new_from_name(Gdk.Display.get_default(), "se-resize")))
+        grip.connect("button-press-event", lambda _g, e: (self.win.begin_resize_drag(Gdk.WindowEdge.SOUTH_EAST, e.button,
+                                                                                    int(e.x_root), int(e.y_root), e.time), True)[1])
+        grip_row.pack_end(grip, False, False, 0); box.pack_end(grip_row, False, False, 0)
+        w.connect("configure-event", self._on_configure)
         w.show_all()
         self._apply_logfx(self.logfx)          # pin the dark log background from launch
         self._res_load()                       # read the resource dial's state (hides ↻ apply unless pending)
@@ -334,7 +367,56 @@ class Launcher:
                 pass
         self.status.set_text("Stopping…" if pids else "Not running.")
 
+    PREFS = os.path.expanduser("~/.config/BANKON/launcher.json")
+
+    def _prefs(self):
+        try:
+            with open(self.PREFS) as f: return json.load(f)
+        except Exception: return {}
+
+    def _save_pref(self, k, v):
+        d = self._prefs(); d[k] = v
+        try:
+            os.makedirs(os.path.dirname(self.PREFS), exist_ok=True)
+            with open(self.PREFS, "w") as f: json.dump(d, f)
+        except Exception: pass
+
+    def _console_wid(self):
+        """X window id of the ₿ANKON console (Qt) — by WM_CLASS, so the launcher itself is never matched."""
+        try:
+            out = subprocess.run(["wmctrl", "-lx"], capture_output=True, text=True, timeout=3).stdout
+            for ln in out.splitlines():
+                parts = ln.split(None, 3)
+                if len(parts) >= 3 and parts[2].startswith("bankon_qt.py"): return parts[0]
+        except Exception: pass
+        return None
+
+    def _console_opacity(self, frac=None):
+        """Set (or, frac=None, clear) _NET_WM_WINDOW_OPACITY on the console window. Debounced by the caller."""
+        wid = self._console_wid(); self._fx_wid = wid
+        if not wid: return False
+        try:
+            if frac is None or frac >= 0.999:
+                subprocess.run(["xprop", "-id", wid, "-remove", "_NET_WM_WINDOW_OPACITY"], timeout=3, capture_output=True)
+            else:
+                op = 0.40 + 0.60 * max(0.0, min(1.0, (frac - 0.20) / 0.80))     # slider 20…100 → opacity 40…100 %
+                subprocess.run(["xprop", "-id", wid, "-f", "_NET_WM_WINDOW_OPACITY", "32c", "-set",
+                                "_NET_WM_WINDOW_OPACITY", str(int(op * 0xFFFFFFFF))], timeout=3, capture_output=True)
+        except Exception: pass
+        return False
+
+    def _fx_console_schedule(self):
+        if self._fx_tid: GLib.source_remove(self._fx_tid)
+        frac = self.logfx.get_value() / 100.0 if self.fx_console.get_active() else None
+        self._fx_tid = GLib.timeout_add(150, lambda: (setattr(self, "_fx_tid", None), self._console_opacity(frac))[1])
+
+    def _on_fx_console(self, btn):
+        self._save_pref("fx_console", btn.get_active())
+        self._fx_console_schedule()
+
     def _apply_logfx(self, scale):
+        if getattr(self, "fx_console", None) is not None and self.fx_console.get_active():
+            self._fx_console_schedule()
         # TRANSPARENCY is the effect; brightness is only a minor augment. The text colour stays in
         # a readable mid-grey band and the background is PINNED dark — never a white-out.
         frac = scale.get_value() / 100.0
@@ -530,7 +612,7 @@ class Launcher:
                 x.show(); self._log_size(x._sw, "s", window=False); x.set_expanded(False)
             for w in extras:
                 w.show()
-            GLib.idle_add(lambda: self.win.resize(1, 1) and False)
+            GLib.idle_add(lambda: self._shrink() and False)
             self.status.set_text("view 🖥 M desktop.")
         elif mode == "l":               # 📺 television — big type, live logs, ~¾ of the screen, centred
             for x in logs:
@@ -574,7 +656,7 @@ class Launcher:
             sw.set_min_content_height({"s": 120}.get(mode, 340))   # S floor: both open still fit 768 px
             if window:
                 self.win.unmaximize()
-                GLib.idle_add(lambda: self.win.resize(1, 1) and False)   # shrink-to-fit
+                GLib.idle_add(lambda: self._shrink() and False)   # shrink-to-fit
 
     def _mark_view(self, mode):
         # the view state + the pressed-orange switcher button, without re-laying the window out
@@ -655,13 +737,142 @@ class Launcher:
         self.win.present()                                              # …₿UTTON back on top
         self.status.set_text("⚓ console behind · click DOCK to park")
 
+    # ── STICKY DOCK: once docked, the ₿UTTON rides the console's footer — it follows every move/resize of the
+    #    console; dragging the ₿UTTON away (or clicking ⚓ DOCKED) undocks; the console closing undocks. ──
+    _FOLLOW_MS = 700
+
+    def _shrink(self):
+        """Shrink-to-fit — except while UNDER-docked, where the size is the user's (corner pull) and must hold."""
+        if getattr(self, "_docked", False) and getattr(self, "_dock_mode", "footer") == "under": return False
+        self.win.resize(1, 1); return False
+
+    # ── DOCK MODES: footer (on the console's bottom strip) · under (below the console, ≥ its width, widen to the
+    #    screen edge) · left · right · top. Drag the ₿UTTON to a console edge and let go → it snaps there. ──
+    DOCK_ZONE = 56
+
+    def _screen_w(self):
+        return self._monitor_geom()[0] + self._monitor_geom()[2]
+
+    def _mode_pos(self, qt, mode):
+        bw, bh = self.win.get_size()
+        if mode == "under":
+            w = max(bw, qt["w"]); w = min(w, self._screen_w())
+            x = min(qt["x"], max(0, self._screen_w() - w))
+            return x, qt["y"] + qt["h"] + 2, w
+        if mode == "left":  return max(0, qt["x"] - bw - 6), qt["y"], None
+        if mode == "right": return qt["x"] + qt["w"] + 6, qt["y"], None
+        if mode == "top":   return max(0, qt["x"] + (qt["w"] - bw) // 2), max(0, qt["y"] - bh - 40), None
+        x, y = self._dock_pos(qt); return x, y, None
+
+    def _zone(self, qt):
+        """Which console edge the ₿UTTON was dropped on — the CLOSEST matching edge wins (None = not near one)."""
+        bx, by = self.win.get_position(); bw, bh = self.win.get_size(); Z = self.DOCK_ZONE
+        qx, qy, qw, qh = qt["x"], qt["y"], qt["w"], qt["h"]
+        hover = bx < qx + qw and bx + bw > qx; vover = by < qy + qh and by + bh > qy
+        cand = []
+        if hover: cand.append((abs(by - (qy + qh)), "under"))
+        if hover and by > qy: cand.append((abs((by + bh) - (qy + qh)), "footer"))
+        if vover: cand += [(abs((bx + bw) - qx), "left"), (abs(bx - (qx + qw)), "right")]
+        if hover: cand.append((max(0, abs((by + bh) - qy) - 30), "top"))
+        cand = [c for c in cand if c[0] <= Z]
+        return min(cand)[1] if cand else None
+
+    def _on_configure(self, *_):
+        if time.monotonic() < getattr(self, "_prog_until", 0): return False     # our own move/resize
+        if getattr(self, "_settle_tid", None): GLib.source_remove(self._settle_tid)
+        self._settle_tid = GLib.timeout_add(450, self._settled)
+        return False
+
+    def _settled(self):
+        self._settle_tid = None
+        qt = self._find_overview()
+        if not qt: return False
+        z = self._zone(qt)
+        if z and (not getattr(self, "_docked", False) or z != getattr(self, "_dock_mode", None)):
+            self._dock_mode = z; self._save_pref("dock_mode", z); self._park(qt)
+            self._set_docked(True, f"⚓ dropped → docked {self.DOCK_NAMES[z]}")
+        return False
+
+    DOCK_NAMES = {"footer": "on the footer", "under": "under the console", "left": "left of the console",
+                  "right": "right of the console", "top": "above the console"}
+
+    DIRECTIONS = ("<b>⚓ Docking the ₿UTTON to the ₿ANKON console</b>\n"
+                  "• <b>double-click this title</b> — small mode, docked on the console's footer · again — undock\n"
+                  "• <b>drag and let go</b> at a console edge — it snaps: <b>footer</b> (inside the bottom strip) · "
+                  "<b>under</b> (below the console, full width — widen on to the screen edge) · <b>left</b> · <b>right</b> · <b>top</b>\n"
+                  "• <b>⇲ pull the corner</b> — width and height together; under-dock keeps your size\n"
+                  "• docked, it <b>follows</b> the console's moves and resizes · drag it away or click <b>⚓ DOCKED</b> to undock\n"
+                  "• the dock and its place are <b>remembered</b>; START / 📞 CALL re-dock when the console appears")
+
+    def _title_click(self, _w, e):
+        if e.type != Gdk.EventType._2BUTTON_PRESS: return False
+        if getattr(self, "_docked", False):
+            self._set_docked(False, "⚓ undocked (double-click the title to dock again)"); return True
+        self._set_view("s")                                          # small mode first …
+        self._dock_mode = "footer"; self._save_pref("dock_mode", "footer")
+        GLib.timeout_add(250, lambda: (self.on_dock(None), False)[1])  # … then dock once it has shrunk
+        pop = Gtk.Popover(); pop.set_relative_to(self._title_widget)
+        lab = Gtk.Label(); lab.set_markup(self.DIRECTIONS); lab.set_line_wrap(True); lab.set_max_width_chars(70)
+        lab.set_margin_start(10); lab.set_margin_end(10); lab.set_margin_top(8); lab.set_margin_bottom(8)
+        pop.add(lab); lab.show(); pop.popup()
+        GLib.timeout_add_seconds(12, lambda: (pop.popdown(), False)[1])
+        return True
+
+    def _set_docked(self, on, why=""):
+        self._docked = on
+        self._save_pref("docked", on)
+        self.dock_btn.set_label("⚓ DOCKED" if on else "⚓ DOCK")
+        ctx = self.dock_btn.get_style_context(); (ctx.add_class if on else ctx.remove_class)("viewon")
+        if on and not getattr(self, "_follow_tid", None):
+            self._follow_tid = GLib.timeout_add(self._FOLLOW_MS, self._follow)
+        if not on and getattr(self, "_follow_tid", None):
+            GLib.source_remove(self._follow_tid); self._follow_tid = None
+        if why: self.status.set_text(why)
+
+    def _park(self, qt):
+        mode = getattr(self, "_dock_mode", None) or self._prefs().get("dock_mode", "footer")
+        self._dock_mode = mode
+        x, y, w = self._mode_pos(qt, mode)
+        self._prog_until = time.monotonic() + 0.8                    # our move must not read as a user drop
+        if w:                                                       # under: ≥ the console's width, height fits below it
+            sh = self._monitor_geom()[1] + self._monitor_geom()[3]
+            h = self.win.get_size()[1]; room = sh - y - 48
+            if room >= 160 and h > room: h = room
+            if (w, h) != tuple(self.win.get_size()): self.win.resize(w, h)
+        self._dock_at = (x, y); self._dock_geo = (qt["x"], qt["y"], qt["w"], qt["h"])
+        self._dock_grace = 3                                         # every park: our own move is not a user drag
+        self.win.move(x, y)
+        self._dock_size = tuple(self.win.get_size())
+
+    def _follow(self):
+        if not getattr(self, "_docked", False):
+            self._follow_tid = None; return False
+        bx, by = self.win.get_position(); at = getattr(self, "_dock_at", None)
+        if getattr(self, "_dock_grace", 0):                        # the WM may nudge a parked window to keep it on
+            self._dock_at = at = (bx, by)                          # screen — where it actually landed IS the dock
+        if at and (abs(bx - at[0]) > 40 or abs(by - at[1]) > 40) and not getattr(self, "_dock_grace", 0):
+            self._follow_tid = None; self._set_docked(False, "⚓ undocked — you moved the ₿UTTON (drop it on an edge to re-dock)")
+            self._on_configure(); return False                       # …a drop on another edge re-docks there
+        self._dock_grace = max(0, getattr(self, "_dock_grace", 0) - 1)
+        qt = self._find_overview()
+        if qt is None:
+            self._follow_tid = None; self._set_docked(False, "⚓ console closed · undocked (DOCK re-docks when it is back)")
+            self._save_pref("docked", True)            # …but remember the wish: it re-docks when the console returns
+            return False
+        if (qt["x"], qt["y"], qt["w"], qt["h"]) != getattr(self, "_dock_geo", None) or \
+           (getattr(self, "_dock_mode", "") != "under" and tuple(self.win.get_size()) != getattr(self, "_dock_size", None)) or \
+           (getattr(self, "_dock_mode", "") == "under" and self.win.get_size()[0] < qt["w"]):
+            self._park(qt); self._dock_grace = 2      # our own move must not read as the user dragging us
+        return True
+
     def on_dock(self, _b):
+        if getattr(self, "_docked", False):
+            self._set_docked(False, "⚓ undocked"); return
         qt = self._find_overview()
         if qt:
-            x, y = self._dock_pos(qt)
-            self.win.move(x, y)
+            self._park(qt); self._dock_grace = 2
             self.win.present()                             # ₿UTTON floats above the console
-            self.status.set_text("⚓ docked")
+            self._set_docked(True, "⚓ docked — following the console")
         else:
             scr = Gdk.Screen.get_default()
             w, h = self.win.get_size()
@@ -686,7 +897,9 @@ class Launcher:
         subprocess.run(["wmctrl", "-i", "-r", qt["id"], "-e", f"0,{qx},{qy},-1,-1"], check=False)
         subprocess.run(["wmctrl", "-i", "-a", qt["id"]], check=False)
         self.win.present()                                 # console behind, ₿UTTON in front
-        self.status.set_text("📞 here · docked")
+        qt = self._find_overview() or qt
+        self._park(qt); self._dock_grace = 2
+        self._set_docked(True, "📞 here · docked — following the console")
 
     def _await_console(self, tries=30):
         # poll for the console window after a CALL-deploy; when it appears: console behind,
@@ -697,10 +910,9 @@ class Launcher:
             qt = self._find_overview()
             if qt:
                 subprocess.run(["wmctrl", "-i", "-a", qt["id"]], check=False)   # raise the console…
-                x, y = self._dock_pos(qt)
-                self.win.move(x, y)
+                self._park(qt); self._dock_grace = 2
                 self.win.present()                                             # …₿UTTON on top, docked
-                self.status.set_text("📞 here · docked")
+                self._set_docked(True, "📞 here · docked — following the console")
                 return False
             self._await_left -= 1
             if self._await_left <= 0:
@@ -715,7 +927,7 @@ class Launcher:
         self.vbox.set_child_packing(x, x.get_expanded(), x.get_expanded(),
                                     0, Gtk.PackType.START)
         if not x.get_expanded() and getattr(self, "_view", "m") not in ("l", "x"):
-            GLib.idle_add(lambda: self.win.resize(1, 1) and False)   # snaps to natural size (not on a TV/full window)
+            GLib.idle_add(lambda: self._shrink() and False)   # snaps to natural size (not on a TV/full window)
         self.load_log()
 
     @staticmethod
@@ -739,7 +951,17 @@ class Launcher:
             GLib.idle_add(lambda: view.scroll_to_iter(               # keep tailing the end
                 buf.get_end_iter(), 0.0, False, 0.0, 1.0) and False)
 
+    def _log_age_label(self):
+        try:
+            age = max(0, int(time.time() - os.path.getmtime(LOG)))
+            ago = f"{age} s" if age < 90 else f"{age // 60} min" if age < 5400 else f"{age // 3600} h"
+            hint = "" if age < 600 or not bankon_pids() else " · quiet (the app logs only warnings and events)"
+            self.logx.set_label(f"📜 ₿ANKON logs (bankon.log) · written {ago} ago{hint}")
+        except OSError:
+            self.logx.set_label("📜 ₿ANKON logs (bankon.log) · no log yet")
+
     def load_log(self):
+        self._log_age_label()
         if self.logx.get_expanded():
             self._fill(self.logview, LOG, "(no log yet — press START)")
         if self.corelogx.get_expanded():
@@ -815,9 +1037,30 @@ class Launcher:
         self.status.set_markup("   ·   ".join(parts))
         self.stop.set_sensitive(bool(pids))
         self.load_log()                                   # live-tail while the accordion is open
+        if pids and not getattr(self, "_docked", False) and self._prefs().get("docked") and not getattr(self, "_redock_tried", False):
+            qt = self._find_overview()                    # remembered dock: ride the console once it is up
+            if qt:
+                self._redock_tried = True; self._park(qt); self._dock_grace = 2
+                self._set_docked(True, "⚓ re-docked (remembered) — following the console")
+        if not pids: self._redock_tried = False
         return True
 
 
+def _single_launcher():
+    """One launcher at a time: an flock on a runtime file. A second launch raises the first and exits."""
+    import fcntl
+    run = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    fh = open(os.path.join(run, f"bankon-launcher-{os.getuid()}.lock"), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB); fh.write(str(os.getpid())); fh.flush()
+        return fh                                        # keep the handle open for the life of the launcher
+    except OSError:
+        subprocess.run(["wmctrl", "-a", "₿ANKON Launcher"], check=False)
+        print("₿ANKON Launcher is already running — brought it to the front; this copy exits.")
+        sys.exit(0)
+
+
 if __name__ == "__main__":
+    _LOCK = _single_launcher()
     Launcher()
     Gtk.main()
