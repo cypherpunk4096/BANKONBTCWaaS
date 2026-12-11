@@ -151,3 +151,22 @@ blocks remain until the filesystem reuses them.
 **Recommended routine:** leave the defaults (bounded, delete Qt on exit); when the record itself is sensitive — before
 lending or selling the disk, after a sensitive session — run **🔥 shred network activity + log** once; if you never want
 the Console's network detail to outlive a session, set **delete on exit** (or **shred on exit** on the spinning disk).
+
+## 9 · What a healthy synced node looks like — the overnight watch, 2026-12-10 → 11
+Measured from the live watch above (§4), blocks 979,517 → 979,657, 134 of them with both a first-header and an
+UpdateTip line seen:
+
+| measure | value |
+|---|---|
+| header → connected tip | median **0 s** (same second) · 90 % within **2 s** · 120 of 134 within 1 s |
+| slower blocks | 4 over 5 s (8, 16, 30 s and one more) — validation pauses on the spinning disk, not the network; the log goes fully silent while Core holds the chain lock |
+| first announcers | peer 296 (`dnsseed.bluematt.me`, manual seed, IPv6) 78 · peer 167 34 · peer 1310 (an outbound peer Core found itself) 7 · 1705 4 · 297 3 · 42, 106 (promoted), 143 2 each |
+| gaps | the longest wait for a block was 52 min (979,527 → 979,528) — network luck; blocks = headers throughout, so the node was never behind |
+| events worth a look | one IPv6 drop of the top announcer (04:23:07, back at 04:23:08); one failed IPv6 dial; no warnings or errors |
+
+**How to read it:** the gap between the header line and the UpdateTip line is the node's own speed; the time between
+blocks is the network's. A long silence with blocks = headers is healthy. A header with no UpdateTip for more than a
+minute, or a silent log with peers dropping, is the node — look at the disk first (§6).
+
+**Note:** the Console's `/api/blockrace` reads the same bounded log tail, so with `debug=net` it remembers well under an
+hour of blocks (3 on 2026-12-11). For a longer record keep the live watch's output, as above.

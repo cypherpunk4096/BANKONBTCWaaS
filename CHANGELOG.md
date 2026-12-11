@@ -25,6 +25,7 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **docs/log-monitoring.md §9:** what a healthy synced node looks like — the overnight watch (134 blocks: median 0 s header→tip, 90 % ≤ 2 s; first announcers).
 - **₿locks tab: all requested blocks** (was 4 — the log tail held under an hour with debug=net); Console fills by cached header walk-back.
 - **Geo Map — direction colours:** dots and arcs blue = dialled out, violet = dialled in; comets stay orange = data IN, green = data OUT; verified 33/33 against Core.
 - **Geo Map — every connection shown** (flat map was 20/24, globe 8/24; now all, with a ✓ shown N of N line); **🌐 allnodes** Bitnodes-style census (off by default), connected peers ringed over the cloud; live-watch filter fix (a second grep held lines).
