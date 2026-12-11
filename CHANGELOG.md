@@ -25,6 +25,8 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **Geo Map — every connection shown** (flat map was 20/24, globe 8/24; now all, with a ✓ shown N of N line); **🌐 allnodes** Bitnodes-style census (off by default), connected peers ringed over the cloud; live-watch filter fix (a second grep held lines).
+- **Geo Map:** ₿ price and 🏠 node cards fold to one line and dock into the top menu (own row, dynamic width, fields drop by priority); GEOmap.oracle accordion; **flatearth shows every connection** (Tor/I2P band was off-scene) and a **📜 scroll** style; sharper button shading.
 - **docs/log-monitoring.md:** where every log lives, safe bounded reads, each surface, a live watch, the common lines explained, the incidents, and best practice for removing networking information. Console exit option is now **keep (default) · delete · shred**; the node book counts as network detail.
 - **mempool accordion:** click opens · first double-click folds · double-click folded / hold / ⤴ → back to its tab; lowercase title.
 - **Chart desk:** peek zoom (hold · two-finger · pinch, springs back after release); paints 7× faster (decimation, cosmetic pens, cached layer — crosshair no longer stalls the app). **Time precision** setting: s · ms · µs.

@@ -28,7 +28,7 @@ try:
     from services.world_borders import BORDERS as WORLD_BORDERS   # political overlay (NE 110m admin_0)
 except Exception:                                                 # pragma: no cover
     WORLD_BORDERS = []
-from services.network_view import known_nodes, network_asof
+from services.network_view import known_nodes, network_asof, network_census
 from services.precision import dec18, pct18, sci_int
 from pricecard import DragCard, PriceCard
 
@@ -117,6 +117,24 @@ def subsolar(ts=None):
 def bind(**host):
     """The shell hands in its own helpers so every surface shares one governor, one format switch."""
     globals().update({k: v for k, v in host.items() if v is not None})
+
+
+NETC = {"onion": "#9b59b6", "i2p": "#1abc9c", "cjdns": "#e67e22"}      # peers with no map position, by network
+
+
+def peer_net(p):
+    """The network of a peer that has no map position: Core's own field, else what the address says."""
+    n = p.get("network")
+    if n in ("onion", "i2p", "cjdns"): return n
+    host = (p.get("addr") or "").rsplit(":", 1)[0].strip("[]")
+    if host.startswith("127.") or host == "::1": return "onion"       # inbound through the local Tor proxy
+    return "dns" if host and not is_ip_literal(host) else (n or "unmapped")
+
+
+def unlocated_tip(p):
+    via = " (inbound through the local Tor proxy)" if (p.get("addr") or "").startswith("127.") else ""
+    return (f"{p.get('addr')} · {peer_net(p)}{via} — connected, no map position · "
+            f"{fmt_bytes(p.get('bytessent', 0) + p.get('bytesrecv', 0))} · {'in' if p.get('inbound') else 'out'}")
 
 
 class GlobeWidget(QtWidgets.QWidget):
@@ -610,7 +628,32 @@ class GlobeWidget(QtWidgets.QWidget):
             for i, t in enumerate(lines):
                 qp.setPen(QtGui.QColor("#F7931A") if i == 0 else QtGui.QColor("#d6e3ef"))
                 qp.drawText(QtCore.QPointF(bx + 8, by + 14 + 14 * i), t)
+        self._paint_unlocated(qp, w, h)
+        far = len(self._peers) - sum(1 for (_x, _y, _r, pk) in self._hits if pk in self._peers)
+        if far > 0:
+            f = qp.font(); f.setPointSize(8); qp.setFont(f); qp.setPen(QtGui.QColor("#8aa0b4"))
+            qp.drawText(QtCore.QPointF(10, 18), f"↻ {far} connected peer{'s' if far > 1 else ''} on the far side — drag to turn the globe")
         qp.end()
+    def _paint_unlocated(self, qp, w, h):
+        """Peers with no map position (Tor · I2P · CJDNS · unmapped) cannot sit on the sphere — they get a band along
+        the bottom, every one of them, hoverable like the dots on the globe."""
+        un = getattr(self, "unlocated", None) or []
+        if not un: return
+        from collections import Counter
+        f = qp.font(); f.setPointSize(8); f.setBold(False); qp.setFont(f)
+        byn = Counter(peer_net(p) for p in un)
+        lab = f"⚫ connected without a map position ({len(un)}): " + " · ".join(f"{k} {v}" for k, v in byn.most_common())
+        per = max(1, int((w - 24) // 13)); rows = (len(un) + per - 1) // per
+        y0 = h - 10 - rows * 13 - 16
+        qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(4, 7, 12, 170))
+        qp.drawRoundedRect(QtCore.QRectF(6, y0 - 4, min(w - 12, max(QtGui.QFontMetricsF(f).horizontalAdvance(lab) + 16, per * 13 + 16)), rows * 13 + 24), 6, 6)
+        qp.setPen(QtGui.QColor("#8aa0b4")); qp.drawText(QtCore.QPointF(12, y0 + 9), lab)
+        for i, p in enumerate(un):
+            x = 14 + (i % per) * 13; y = y0 + 16 + (i // per) * 13
+            qp.setPen(QtGui.QPen(QtGui.QColor("#0a121b"), 1)); qp.setBrush(QtGui.QColor(NETC.get(peer_net(p), "#5a6b7b")))
+            qp.drawEllipse(QtCore.QRectF(x, y, 9, 9))
+            self._hits.append((x + 4.5, y + 4.5, 4.5, {"addr": p.get("addr"), "tip": unlocated_tip(p),
+                                                      "label": ((p.get("addr") or "")[:28], f"{peer_net(p)} · {'in' if p.get('inbound') else 'out'} · no map position")}))
 
 
 class AdvancedGeoWidget(QtWidgets.QWidget):
@@ -759,7 +802,7 @@ class PriceOverlay(PriceCard):
     """The 🪙 card as the Geo Map shows it — pricecard.PriceCard with the map's timezone choice and the
     shell's number format. It is one SUBSCRIBER of the shared PriceFeed (attach_price), never a fetcher."""
     def __init__(self, parent, tzfmt):
-        super().__init__(parent, tzfmt=tzfmt, sci=lambda: DISPLAY["mode"] == "scientific", removable=False)
+        super().__init__(parent, tzfmt=tzfmt, sci=lambda: DISPLAY["mode"] == "scientific", removable=False, compact_key="geomap/priceovl_compact")
         self.setToolTip("🪙 drag anywhere to move this card (corners snap-dock) · drag ⇲ to resize · remembered")
         self.hide()
 
@@ -776,24 +819,45 @@ class NodeInfoOverlay(DragCard):
         self._tzfmt = tzfmt
         self._d = {}
         self._flags = ("node", "net", "blocks")
-        self.setToolTip("🏠 drag anywhere on this card to move it out of the way (corners snap-dock, "
-                        "anywhere else stays put) · drag ⇲ to resize · both remembered")
+        self.setToolTip("🏠 double-click the title = one line · double-click the line = into the top menu bar · click the line = "
+                        "full card · drag anywhere to move (corners snap-dock) · drag ⇲ to resize · all remembered")
+        self.on_compact = None
+        self.compact = QtCore.QSettings("BANKON", "bankon-qt").value("geomap/nodeovl_compact", "false") == "true"
         self.hide()
     def _resize_h(self, h):
         return self.wanted_height()             # height follows the enabled lines, always
+    def compact_width(self):
+        f = QtGui.QFont(self.font()); f.setPointSize(9); f.setBold(True)
+        return int(QtGui.QFontMetricsF(f).horizontalAdvance(self._line() ) + 24)
+    def _line(self):
+        node = (self._d.get("node") or "").split(" · ")[0]; net = (self._d.get("net") or "").split(" (")[0]
+        return "🏠 ₿ANKON  " + "  ·  ".join(x for x in (self._d.get("clock", ""), node, net) if x)
+    def mouseDoubleClickEvent(self, e):
+        """ACCORDION: double-click the title → ONE line; double-click the line → the top menu bar; click the line → open."""
+        self.accordion_dblclick(e, 26)
+    def set_compact(self, on):
+        if on == self.compact: return
+        self.compact = on
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("geomap/nodeovl_compact", "true" if on else "false")
+        if self.on_compact: self.on_compact(on)
+        self.update()
     def set_flags(self, flags):
         self._flags = tuple(flags); self.update()
     def set_data(self, d):
         self._d.update(d or {}); self.update()
     def wanted_height(self):
-        return 36 + 16 * len(self._flags)
+        return 28 if self.compact else 36 + 16 * len(self._flags)
     def paintEvent(self, e):
         qp = QtGui.QPainter(self); qp.setRenderHint(QtGui.QPainter.Antialiasing)
         w, h = self.width(), self.height()
         qp.setPen(QtGui.QPen(QtGui.QColor("#00BFFF"), 1))
         qp.setBrush(QtGui.QBrush(QtGui.QColor(4, 7, 12, 215)))
         qp.drawRoundedRect(0, 0, w - 1, h - 1, 8, 8)
-        f = qp.font(); f.setPointSize(11); f.setBold(True); qp.setFont(f)
+        f = qp.font()
+        if self.compact:                                          # ONE line: clock · height · peers
+            f.setPointSize(9); f.setBold(True); qp.setFont(f); qp.setPen(QtGui.QColor("#F7931A"))
+            qp.drawText(QtCore.QRectF(10, 0, w - 16, h), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, self._line()); qp.end(); return
+        f.setPointSize(11); f.setBold(True); qp.setFont(f)
         qp.setPen(QtGui.QColor("#F7931A"))                        # the local node is PROMINENT
         qp.drawText(10, 20, "🏠 ₿ANKON node")
         qp.setPen(QtGui.QColor("#00BFFF"))                        # …with the time beside it
@@ -835,9 +899,12 @@ class GeoMapTab(QtWidgets.QWidget):
         self.connected.setToolTip("Plot every CONNECTED peer at its actual location (arcs + live packet flow); "
                                   "peers with no geo data (Tor/unmapped) are listed honestly, never dropped")
         self.connected.toggled.connect(lambda _: self._redraw()); top.addWidget(self.connected)
-        self.allnodes = QtWidgets.QCheckBox("🌐 world nodes"); self.allnodes.setToolTip(
-            "₿itnodes-style WORLD MAP — plot every node this node knows about (the whole addrman,\n"
-            "self-sourced via getnodeaddresses; no external crawler API). OFF by default — remembered.")
+        self.allnodes = QtWidgets.QCheckBox("🌐 allnodes"); self.allnodes.setToolTip(
+            "allnodes — the Bitnodes idea from this node's own data: every node your node KNOWS (addrman via\n"
+            "getnodeaddresses, up to 5,000), de-duplicated by address-port and counted by network (IPv4 · IPv6 · onion ·\n"
+            "i2p · cjdns) the way Bitnodes counts reachable nodes. Known ≠ connected ≠ verified-reachable: Bitnodes crawls\n"
+            "and handshakes every node; ₿ANKON only reads what its node has heard. The nodes CONNECTED to ₿ANKON keep\n"
+            "their circles on the map and their ringed dots on the sphere, drawn above the cloud. OFF by default — remembered.")
         self.allnodes.setChecked(QtCore.QSettings("BANKON", "bankon-qt").value("geomap/world", "false") == "true")
         self.allnodes.toggled.connect(self._world_toggled); top.addWidget(self.allnodes)
         # POLITICAL overlay (Natural Earth 110m admin_0 boundary lines) + optional nearest-major-city
@@ -869,6 +936,12 @@ class GeoMapTab(QtWidgets.QWidget):
         self.projbox.addItems(["Plate Carrée", "flatearth (azimuthal equidistant)"])
         self.projbox.setToolTip("Flat-map projection · flatearth = North-Pole azimuthal-equidistant (accurate 2D)")
         self.projbox.currentIndexChanged.connect(self._on_proj); top.addWidget(self.projbox)
+        self.scroll_chk = QtWidgets.QCheckBox("📜 scroll")
+        self.scroll_chk.setToolTip("flatearth drawn as an old chart unrolled from a scroll — parchment, ink coasts, rolled ends, "
+                                   "compass rose, degree rim · off = the dark chart")
+        self.scroll_chk.setChecked(QtCore.QSettings("BANKON", "bankon-qt").value("geomap/scroll", "true") == "true")
+        self.scroll_chk.toggled.connect(self._on_scroll); top.addWidget(self.scroll_chk)
+        self._scroll_pm = None; self._scroll_key = None
         self.projmode = "plate"
         self.advbtn = QtWidgets.QPushButton("🔬 Advanced")
         self.advbtn.setToolTip("₿ANKON network science from THIS node's live data: 🩺 peer-diversity / "
@@ -976,7 +1049,9 @@ class GeoMapTab(QtWidgets.QWidget):
         # 🏠 local-node OVERLAY (top-left counterpart) + its data + a 1 s clock in the chosen tz
         self.node_overlay = NodeInfoOverlay(self.stack, self._tzfmt)
         self.node_overlay.on_layout = lambda: self._card_dropped(self.node_overlay, "nodeovl")
+        self.node_overlay.on_compact = lambda _c: self._place_overlays()        # vertical optimise: re-stack on shrink/grow
         self.price_overlay.on_layout = lambda: self._card_dropped(self.price_overlay, "priceovl")
+        self.price_overlay.compact_changed.connect(self._price_compacted)   # the node card slides up under a one-line price
         self._bci = {}
         self._clock_t = QtCore.QTimer(self); self._clock_t.timeout.connect(self._clock_tick)
         self._clock_t.start(1000)
@@ -1041,6 +1116,65 @@ class GeoMapTab(QtWidgets.QWidget):
     def _show_advanced(self):
         self.advanced.refresh_data()           # compute from the CURRENT peers, every open
         self.stack.setCurrentIndex(2)
+    def _on_scroll(self, on):
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("geomap/scroll", "true" if on else "false")
+        self._bg = None; self._scroll_pm = None; self._redraw()
+    @property
+    def _scroll(self):
+        return self.projmode == "flatearth" and getattr(self, "scroll_chk", None) is not None and self.scroll_chk.isChecked()
+    # parchment palette (ink on aged paper)
+    INK = {"paper": "#e3cd9a", "paper_edge": "#b98f52", "sea": "#cfc39a", "sea_rim": "#b7a774", "land": "#d8b273",
+           "coast": "#5e3f17", "border": "#8a6a3a", "grat": "#7a5a30", "label": "#4e3414", "rim": "#3e2810", "roll": "#9c7440"}
+    def _scroll_sheet(self, rect, band_y):
+        """The scroll itself (cached): parchment sheet with a vignette and fibres, rolled ends top and bottom,
+        a title cartouche and a compass rose in the corners the disc leaves free."""
+        key = (int(rect.width()), int(rect.height()), int(band_y))
+        if self._scroll_pm is not None and self._scroll_key == key: return self._scroll_pm
+        import random
+        W, H = int(rect.width()), int(rect.height()); pm = QtGui.QPixmap(W, H); pm.fill(QtCore.Qt.transparent)
+        qp = QtGui.QPainter(pm); qp.setRenderHint(QtGui.QPainter.Antialiasing); I = self.INK
+        roll = 26; sx0, sx1 = 14, W - 14; sy0, sy1 = roll / 2, H - roll / 2
+        g = QtGui.QRadialGradient(W / 2, H / 2, max(W, H) * 0.62)                       # paper: lighter centre, aged edges
+        g.setColorAt(0.0, QtGui.QColor("#efdcad")); g.setColorAt(0.7, QtGui.QColor(I["paper"])); g.setColorAt(1.0, QtGui.QColor(I["paper_edge"]))
+        qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QBrush(g)); qp.drawRect(QtCore.QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0))
+        rnd = random.Random(2048)                                                       # fibres + foxing, deterministic
+        for _ in range(int(W * H / 260)):
+            x, y = rnd.uniform(sx0, sx1), rnd.uniform(sy0, sy1); a = rnd.randint(8, 26)
+            qp.setPen(QtGui.QPen(QtGui.QColor(110, 78, 34, a), 0.6)); qp.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x + rnd.uniform(-3, 3), y + rnd.uniform(-1, 1)))
+        for _ in range(14):
+            x, y, r = rnd.uniform(sx0, sx1), rnd.uniform(sy0, sy1), rnd.uniform(4, 16)
+            qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(140, 96, 40, rnd.randint(10, 24))); qp.drawEllipse(QtCore.QPointF(x, y), r, r * 0.8)
+        for xe, d in ((sx0, 1), (sx1, -1)):                                              # side shading where the paper curls
+            lg = QtGui.QLinearGradient(xe, 0, xe + d * 18, 0); lg.setColorAt(0, QtGui.QColor(90, 60, 25, 90)); lg.setColorAt(1, QtGui.QColor(90, 60, 25, 0))
+            qp.setBrush(QtGui.QBrush(lg)); qp.drawRect(QtCore.QRectF(min(xe, xe + d * 18), sy0, 18, sy1 - sy0))
+        for yc in (sy0, sy1):                                                            # the two ROLLS
+            lg = QtGui.QLinearGradient(0, yc - roll / 2, 0, yc + roll / 2)
+            for t, c in ((0, "#4a3214"), (0.25, I["roll"]), (0.45, "#e9d29c"), (0.7, I["roll"]), (1, "#3a270f")): lg.setColorAt(t, QtGui.QColor(c))
+            qp.setBrush(QtGui.QBrush(lg)); qp.setPen(QtGui.QPen(QtGui.QColor("#2e1e0a"), 1))
+            qp.drawRoundedRect(QtCore.QRectF(2, yc - roll / 2, W - 4, roll), roll / 2, roll / 2)
+            for xe in (2, W - 2):                                                        # wooden end knobs
+                qp.setBrush(QtGui.QColor("#3b2208")); qp.drawEllipse(QtCore.QPointF(xe, yc), 5, roll / 2 + 2)
+            qp.setPen(QtGui.QPen(QtGui.QColor(255, 240, 200, 70), 1)); qp.drawLine(QtCore.QPointF(roll, yc - roll * 0.22), QtCore.QPointF(W - roll, yc - roll * 0.22))
+        cx, cy = W / 2, (band_y - rect.top()) / 2 + roll / 2                           # disc centre in sheet coordinates
+        f = QtGui.QFont("serif"); f.setItalic(True); f.setBold(True); f.setPointSize(15); qp.setFont(f); qp.setPen(QtGui.QColor(I["label"]))
+        qp.drawText(QtCore.QPointF(sx0 + 18, sy0 + roll / 2 + 26), "₿ANKON")
+        f.setPointSize(8); f.setBold(False); qp.setFont(f)
+        qp.drawText(QtCore.QPointF(sx0 + 18, sy0 + roll / 2 + 42), "terra plana · azimuthal equidistant")
+        qp.drawText(QtCore.QPointF(sx0 + 18, sy0 + roll / 2 + 55), "true distance & bearing from the Pole")
+        rx, ry, rr = sx1 - 62, sy0 + roll / 2 + 58, 36                                   # compass rose
+        qp.setPen(QtGui.QPen(QtGui.QColor(I["rim"]), 0.8)); qp.setBrush(QtCore.Qt.NoBrush)
+        qp.drawEllipse(QtCore.QPointF(rx, ry), rr * 0.62, rr * 0.62); qp.drawEllipse(QtCore.QPointF(rx, ry), rr * 0.7, rr * 0.7)
+        for k in range(8):
+            a = math.radians(k * 45); L = rr if k % 2 == 0 else rr * 0.55; wdt = 6 if k % 2 == 0 else 4
+            tip = QtCore.QPointF(rx + L * math.sin(a), ry - L * math.cos(a))
+            l = QtCore.QPointF(rx + wdt * math.sin(a - math.pi / 2), ry - wdt * math.cos(a - math.pi / 2))
+            r_ = QtCore.QPointF(rx + wdt * math.sin(a + math.pi / 2), ry - wdt * math.cos(a + math.pi / 2))
+            qp.setBrush(QtGui.QColor(I["rim"])); qp.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(rx, ry), l, tip]))
+            qp.setBrush(QtGui.QColor("#e8d3a0")); qp.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(rx, ry), r_, tip]))
+        f.setItalic(False); f.setBold(True); f.setPointSize(8); qp.setFont(f); qp.setPen(QtGui.QColor(I["label"]))
+        qp.drawText(QtCore.QRectF(rx - 10, ry - rr - 15, 20, 12), QtCore.Qt.AlignCenter, "N")
+        qp.end(); self._scroll_pm, self._scroll_key = pm, key
+        return pm
     def _on_proj(self, i):
         self.projmode = "flatearth" if i == 1 else "plate"
         self._bg = None                        # projection changed → rebuild background
@@ -1101,6 +1235,20 @@ class GeoMapTab(QtWidgets.QWidget):
               if self.price_overlay.isVisible() else 10)
         self._place_card(self.node_overlay, "nodeovl", int(self.stack.width() * 0.4),
                          self.node_overlay.wanted_height(), ty_tr=ty)
+    def _price_compacted(self, on):
+        """VERTICAL OPTIMISE: a card sitting directly under the price card follows its bottom edge up (shrink) or down (grow)."""
+        po, no = self.price_overlay, self.node_overlay
+        old_bottom = po.y() + (getattr(po, "_full_h", 150) if on else po.COMPACT_H)
+        overlap = no.x() < po.x() + max(po.width(), getattr(po, "_full_w", po.width())) and po.x() < no.x() + no.width()
+        if overlap and abs(no.y() - (old_bottom + 8)) <= 24:
+            no.move(no.x(), po.y() + po.height() + 8)
+            st = QtCore.QSettings("BANKON", "bankon-qt")              # remember the spot as FREE — no corner snap here
+            try: old = [int(t) for t in (st.value("geomap/nodeovl_geom") or "").split(",")]; ow, oh = old[2], old[3]
+            except Exception: ow, oh = no.width(), no.height()
+            if not getattr(no, "compact", False): ow, oh = no.width(), no.height()
+            st.setValue("geomap/nodeovl", "free"); st.setValue("geomap/nodeovl_geom", f"{no.x()},{no.y()},{ow},{oh}")
+        else:
+            self._place_overlays()
     def _place_card(self, card, key, def_w, def_h, ty_tr=10):
         if card._drag is not None or card._resz is not None:
             return                               # never yank a card while the hand is on it
@@ -1114,6 +1262,7 @@ class GeoMapTab(QtWidgets.QWidget):
             gx, gy, gw, gh = 10, 10, 0, 0
         sw, sh = self.stack.width(), self.stack.height()
         nw = max(240, min(gw or def_w, max(240, sw - 20)))
+        if getattr(card, "compact", False) and hasattr(card, "compact_width"): nw = min(card.compact_width(), sw - 20)   # horizontal optimise
         nh = card._resize_h(gh or def_h)
         pos = {"TL": (10, 10), "TR": (sw - nw - 10, ty_tr),
                "BL": (10, sh - nh - 10), "BR": (sw - nw - 10, sh - nh - 10)}.get(dock)
@@ -1206,7 +1355,12 @@ class GeoMapTab(QtWidgets.QWidget):
             if abs(dx) < 40 and abs(dy) < 40:
                 dock = k; break
         st.setValue(f"geomap/{key}", dock)
-        st.setValue(f"geomap/{key}_geom", f"{g.x()},{g.y()},{g.width()},{g.height()}")
+        if getattr(card, "compact", False):                      # a one-line card saves its POSITION, never its tiny size
+            try: old = [int(t) for t in (st.value(f"geomap/{key}_geom") or "").split(",")]; ow, oh = old[2], old[3]
+            except Exception: ow, oh = 0, 0
+            st.setValue(f"geomap/{key}_geom", f"{g.x()},{g.y()},{ow},{oh}")
+        else:
+            st.setValue(f"geomap/{key}_geom", f"{g.x()},{g.y()},{g.width()},{g.height()}")
         self._place_overlays()
     # ── 🏠 local-node overlay: prominent, actual data — node/net/blocks toggles + time ──
     def _nodeinfo_changed(self, _on):
@@ -1421,6 +1575,12 @@ class GeoMapTab(QtWidgets.QWidget):
         self._act = (d or {}).get("events", [])
         self._fill_act_feed()
         self._redraw()
+    def _census_txt(self, net_when, kn):
+        c = network_census(); bn = c.get("by_net") or {}
+        order = ("ipv4", "ipv6", "onion", "i2p", "cjdns")
+        parts = " · ".join(f"{k} {bn[k]:,}" for k in order if bn.get(k)) + "".join(f" · {k} {v:,}" for k, v in bn.items() if k not in order)
+        return (f"🌐 allnodes {c.get('total', kn):,} known ({parts}) · {kn:,} on the map, {c.get('unlocated', 0):,} without a position"
+                + (f" · globe draws {min(700, kn)}" if kn > 700 else "") + f" @ {net_when}")
     def _world_toggled(self, on):
         QtCore.QSettings("BANKON", "bankon-qt").setValue("geomap/world", "true" if on else "false")
         self.refresh()
@@ -1577,8 +1737,10 @@ class GeoMapTab(QtWidgets.QWidget):
         return None
     def _build_bg(self):
         """World + graticule + the whole known network as a dim density layer (one pixmap)."""
-        pm = QtGui.QPixmap(self.W, self.H); pm.fill(QtGui.QColor("#071019"))
+        pm = QtGui.QPixmap(self.W, self.H); pm.fill(QtCore.Qt.transparent if self._scroll else QtGui.QColor("#071019"))
         qp = QtGui.QPainter(pm); qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        if self._scroll:
+            self._build_bg_scroll(qp); qp.end(); self._bg = pm; self._bg_n = len(self._net); return
         if self.projmode == "flatearth":
             # ocean disc first, so the flat-earth reads as a distinct body on the scene
             qp.setPen(QtGui.QPen(QtGui.QColor("#16324a"), 1.4)); qp.setBrush(QtGui.QBrush(QtGui.QColor("#0a1723")))
@@ -1675,6 +1837,42 @@ class GeoMapTab(QtWidgets.QWidget):
             x, y = self.proj(nd["lon"], nd["lat"]); qp.drawEllipse(QtCore.QPointF(x, y), 1.7, 1.7)
         qp.end()
         self._bg = pm; self._bg_n = len(self._net)
+    def _build_bg_scroll(self, qp):
+        """The flatearth disc in INK on the parchment: sea wash, land, coasts, borders, graticule, a degree-ruled rim."""
+        I = self.INK; cx, cy, R = self.W / 2, self.H / 2, self._AE_R
+        g = QtGui.QRadialGradient(cx, cy, R); g.setColorAt(0, QtGui.QColor(I["sea"])); g.setColorAt(1, QtGui.QColor(I["sea_rim"]))
+        qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QBrush(g)); qp.drawEllipse(QtCore.QPointF(cx, cy), R, R)
+        qp.setPen(QtGui.QPen(QtGui.QColor(I["coast"]), 1.1)); qp.setBrush(QtGui.QColor(I["land"]))
+        for poly in WORLD:
+            ring = densify_latlon(poly)
+            if any(la <= -89 for _lo, la in poly):
+                pts = [QtCore.QPointF(*self.proj(lo, la)) for lo, la in ring if la > -85]
+                if len(pts) >= 2: qp.drawPolyline(QtGui.QPolygonF(pts))
+                continue
+            qp.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*self.proj(lo, la)) for lo, la in ring]))
+        if getattr(self, "borders_chk", None) and self.borders_chk.isChecked() and WORLD_BORDERS:
+            qp.setBrush(QtCore.Qt.NoBrush); qp.setPen(QtGui.QPen(QtGui.QColor(138, 106, 58, 150), 0.8, QtCore.Qt.DashLine))
+            for line in WORLD_BORDERS:
+                qp.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(*self.proj(lo, la)) for lo, la in densify_latlon(line)]))
+        qp.setBrush(QtCore.Qt.NoBrush); qp.setPen(QtGui.QPen(QtGui.QColor(122, 90, 48, 110), 0.7))
+        for la in range(-60, 91, 30):
+            rho = R * (90 - la) / 180.0; qp.drawEllipse(QtCore.QPointF(cx, cy), rho, rho)
+        for lo in range(-180, 180, 30):
+            x, y = self.proj(lo, -90); qp.drawLine(QtCore.QPointF(cx, cy), QtCore.QPointF(x, y))
+        qp.setPen(QtGui.QPen(QtGui.QColor(122, 90, 48, 170), 1.0, QtCore.Qt.DashLine)); qp.drawEllipse(QtCore.QPointF(cx, cy), R / 2, R / 2)
+        qp.setPen(QtGui.QPen(QtGui.QColor(I["rim"]), 2.2)); qp.drawEllipse(QtCore.QPointF(cx, cy), R, R)        # degree-ruled rim
+        qp.setPen(QtGui.QPen(QtGui.QColor(I["rim"]), 0.8)); qp.drawEllipse(QtCore.QPointF(cx, cy), R + 7, R + 7)
+        for d in range(0, 360, 5):
+            a = math.radians(d); L = 7 if d % 30 == 0 else 4 if d % 10 == 0 else 2.5
+            qp.drawLine(QtCore.QPointF(cx + R * math.sin(a), cy - R * math.cos(a)), QtCore.QPointF(cx + (R + L) * math.sin(a), cy - (R + L) * math.cos(a)))
+        f = QtGui.QFont("serif"); f.setItalic(True); f.setPointSize(8); qp.setFont(f); qp.setPen(QtGui.QColor(I["label"]))
+        for la in (60, 30, 0, -30, -60):
+            rho = R * (90 - la) / 180.0; qp.drawText(QtCore.QPointF(cx + rho * 0.7071 + 3, cy - rho * 0.7071 - 2), f"{la}°")
+        for lo, tag in ((0, "0°"), (90, "90°E"), (180, "180°"), (-90, "90°W")):
+            x, y = self.proj(lo, -78); qp.drawText(QtCore.QPointF(x - 12, y + 4), tag)
+        qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(94, 63, 23, 70))
+        for nd in self._net:
+            x, y = self.proj(nd["lon"], nd["lat"]); qp.drawEllipse(QtCore.QPointF(x, y), 1.5, 1.5)
     def _redraw(self):
         from collections import Counter
         self.scene.clear(); self._fanim = []; self._flows = []
@@ -1695,7 +1893,8 @@ class GeoMapTab(QtWidgets.QWidget):
         # great-circle arcs from our node to each connected peer (inferred edges)
         if my and show_conn:
             mx, my_y = self.proj(my[1], my[0])
-            arc_pen = QtGui.QPen(QtGui.QColor(247, 147, 26, 120), 1.0)
+            arc_pen = (QtGui.QPen(QtGui.QColor(139, 37, 0, 165), 1.1) if self._scroll        # red-brown ink on the parchment
+                       else QtGui.QPen(QtGui.QColor(247, 147, 26, 120), 1.0))
             self._flows = []
             for p in self._peers:
                 ip, _host = self._peer_ip(p)
@@ -1749,7 +1948,10 @@ class GeoMapTab(QtWidgets.QWidget):
             if acc and self.acc_chk.isChecked():
                 self._draw_acc(x, y, g["lat"], acc, col)     # the ADDRESS is inside this circle
             self.scene.addEllipse(x - r - 3, y - r - 3, 2 * (r + 3), 2 * (r + 3), QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(QtGui.QColor(col.red(), col.green(), col.blue(), 60)))
-            d = self.scene.addEllipse(x - r, y - r, 2 * r, 2 * r, QtGui.QPen(QtGui.QColor("#eef3f8"), 1), QtGui.QBrush(col))
+            if self._net:                                    # allnodes on: CONNECTED to ₿ANKON stands out from the cloud
+                self.scene.addEllipse(x - r - 6, y - r - 6, 2 * (r + 6), 2 * (r + 6),
+                                      QtGui.QPen(QtGui.QColor("#4e3414" if self._scroll else "#eef3f8"), 1.2), QtGui.QBrush(QtCore.Qt.NoBrush))
+            d = self.scene.addEllipse(x - r, y - r, 2 * r, 2 * r, QtGui.QPen(QtGui.QColor("#3b2a14" if self._scroll else "#eef3f8"), 1), QtGui.QBrush(col))
             # city truth ladder: the mmdb's own per-IP city name first, then the nearest city
             # from the complete GeoNames list (population shown when the full dataset is live)
             _ce = nearest_city_entry(g["lat"], g["lon"])
@@ -1820,23 +2022,37 @@ class GeoMapTab(QtWidgets.QWidget):
                 bt.setBrush(QtGui.QColor("#f85149")); bt.setPos(bx - 4, by - 7)
                 bt.setToolTip(f"🚫 banned {_bip} · {flag(gb['iso'])} {gb['country']} · until "
                               + self._tzfmt(_until, "%m-%d %H:%M") + f" {self.tz_box.currentText()}")
-        if unlocated:
+        band = 0
+        self.globe.unlocated = list(unlocated)                          # the globe lists them in its own band
+        if unlocated and self.projmode == "flatearth":
+            # flatearth crops to the disc's square — the strip gets its OWN band under the disc, every peer shown
+            m = self._AE_R + 18; x0 = self.W / 2 - m + 14; y0 = self.H / 2 + m + 8; wmax = 2 * m - 28
+            byn = Counter(peer_net(p) for p in unlocated)
+            lab = self.scene.addSimpleText(f"⚫ connected without a map position ({len(unlocated)}): "
+                                           + " · ".join(f"{k} {v}" for k, v in byn.most_common()))
+            lab.setBrush(QtGui.QColor(self.INK["label"] if self._scroll else "#8aa0b4")); lab.setPos(x0, y0)
+            ux, uy = x0, y0 + 18
+            for p in unlocated:
+                if ux + 10 > x0 + wmax: ux = x0; uy += 13
+                c = QtGui.QColor(NETC.get(peer_net(p), "#5a6b7b"))
+                d = self.scene.addEllipse(ux, uy, 9, 9, QtGui.QPen(QtGui.QColor("#3b2a14" if self._scroll else "#0a121b"), 1), QtGui.QBrush(c))
+                d.setToolTip(unlocated_tip(p))
+                ux += 13
+            band = uy + 13 - (self.H / 2 + m)
+        elif unlocated:
             uy = self.H - 16
             _ndns = sum(1 for p in unlocated if not is_ip_literal((p.get("addr") or "").rsplit(":", 1)[0].strip("[]")))
             _kinds = ("DNS-named (resolving…) / " if _ndns else "") + "tor / unmapped"
             lab = self.scene.addSimpleText(f"⚫ no geo data ({len(unlocated)}): {_kinds} —")
             lab.setBrush(QtGui.QColor("#8aa0b4")); lab.setPos(8, uy - 4)
             ux = 8 + lab.boundingRect().width() + 10
-            for p in unlocated[:12]:
-                d = self.scene.addEllipse(ux, uy, 8, 8, QtGui.QPen(QtGui.QColor("#5a6b7b"), 1),
-                                          QtGui.QBrush(QtGui.QColor("#22303c")))
-                d.setToolTip(f"{p.get('addr')} · no geolocation (Tor/I2P/unmapped) · "
-                             f"{fmt_bytes(p.get('bytessent', 0) + p.get('bytesrecv', 0))} · "
-                             f"{'in' if p.get('inbound') else 'out'}")
-                ux += 14
-            if len(unlocated) > 12:
-                more = self.scene.addSimpleText(f"+{len(unlocated) - 12}")
-                more.setBrush(QtGui.QColor("#8aa0b4")); more.setPos(ux + 2, uy - 4)
+            per = max(1, int((self.W - ux - 8) // 13)); rows = (len(unlocated) + per - 1) // per
+            if rows > 1: lab.setPos(8, uy - 4 - (rows - 1) * 13)                 # every peer shown — rows grow upward
+            for i, p in enumerate(unlocated):
+                dx = ux + (i % per) * 13; dy = uy - (rows - 1 - i // per) * 13
+                d = self.scene.addEllipse(dx, dy, 9, 9, QtGui.QPen(QtGui.QColor("#0a121b"), 1),
+                                          QtGui.QBrush(QtGui.QColor(NETC.get(peer_net(p), "#5a6b7b"))))
+                d.setToolTip(unlocated_tip(p))
         # Log-based connection ACTIVITY — geolocate recent connect/fail events when the peer RPC is
         # choked, so the geo map / globe isn't empty during IBD. connected=green · failed=red · inbound=blue.
         act_plotted = 0
@@ -1865,7 +2081,14 @@ class GeoMapTab(QtWidgets.QWidget):
         # otherwise the flat-earth occupies only the centre of a wide letterboxed scene
         if self.projmode == "flatearth":
             cx, cy, m = self.W / 2, self.H / 2, self._AE_R + 18
-            self.scene.setSceneRect(cx - m, cy - m, 2 * m, 2 * m)
+            band = max(band, 6)
+            if self._scroll:                                            # the sheet wraps the disc AND the band, rolls outside
+                rect = QtCore.QRectF(cx - m - 28, cy - m - 44, 2 * m + 56, 2 * m + 44 + band + 34)
+                sh = self.scene.addPixmap(self._scroll_sheet(rect, cy + m + band))
+                sh.setPos(rect.topLeft()); sh.setZValue(-1)
+                self.scene.setSceneRect(rect)
+            else:
+                self.scene.setSceneRect(cx - m, cy - m - 4, 2 * m, 2 * m + band + 8)
         else:
             self.scene.setSceneRect(0, 0, self.W, self.H)
         self.view.fitInView(self.scene.sceneRect(), QtCore.Qt.KeepAspectRatio)
@@ -1880,10 +2103,11 @@ class GeoMapTab(QtWidgets.QWidget):
             _unl = len(unlocated)
             _kn = len(self._net or [])
             self.info.setText(
-                (f"Network {_kn:,} located of ≤5,000 sampled addrman entries (getnodeaddresses; onion/i2p/unmapped excluded) @ {net_when}"
-                 + (f" · globe draws {min(700, _kn)}" if _kn > 700 else "") + " · " if self._net else "") +
-                f"connected: {located} located" + (f" + {_unl} no-geo (tor/unmapped)" if _unl else "") +
-                f" of {len(self._peers)} · {len(cc)} countries{_amed} · orange dots = data IN · green = data OUT · "
+                (self._census_txt(net_when, _kn) + " · " if self._net else "") +
+                (f"✓ shown {located + _unl} of {len(self._peers)} connections" if located + _unl == len(self._peers)
+                 else f"⚠ shown {located + _unl} of {len(self._peers)} connections") +
+                (f" (Core reports {self._ni['connections']})" if (self._ni or {}).get("connections") not in (None, len(self._peers)) else "") +
+                f" — {located} on the map + {_unl} without a position (tor/i2p/unmapped) · {len(cc)} countries{_amed} · orange dots = data IN · green = data OUT · "
                 "arcs inferred · geo approximate (EPSG:4326)" + ("" if HAVE_GEOIP else "  (GeoIP DB missing)"))
         top_c = "  ".join(f"{flag(iso)} {iso} {n}" for iso, n in cc.most_common(12))
         top_a = "  ·  ".join(f"{o} {n}" for o, n in asncc.most_common(4))

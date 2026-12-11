@@ -40,6 +40,19 @@ pages, a public **REST API**, and network breakdowns (IPv4 / IPv6 / Tor, by vers
   scoped to *your* node's view rather than the whole network. A future BANKON "network map"
   could optionally use `getnodeaddresses` for a wider sample.
 
+## Adopted from the source (2026-12-10 review of `crawl.py`, `resolve.py`, `export.py`)
+- **Count every node, Tor included.** `resolve.raw_geoip` gives a `.onion` node no position but keeps it, as ASN
+  `TOR` / org "Tor network"; `crawl.py` reports "Reachable nodes: N, IPv4, IPv6, .onion". The Geo Map's **🌐 allnodes**
+  (off by default) now counts the same way from `getnodeaddresses`: total known, by network (IPv4 · IPv6 · onion · i2p ·
+  cjdns), how many are on the map and how many have no position.
+- **De-duplicate by address-port** (`export.get_row`'s `n_set`).
+- **Round positions to 4 dp** (`GEO_PREC = Decimal(".0001")`).
+- **Connections first.** The same rule applied to the nodes connected to ₿ANKON: every one is drawn — on the map, or
+  in the band for peers without a position — on the flat map, the flatearth and the globe; the info line says
+  "✓ shown N of N connections" and names Core's own count if it ever differs.
+- **The honest difference:** Bitnodes crawls and handshakes every node, so its nodes are *reachable*. allnodes only
+  reads what this node has heard, so its nodes are *known*. The tooltip says so.
+
 ## Attribution
 Bitnodes is © Addy Yeow and contributors, MIT-licensed. Any code or ideas adapted into
 BANKON retain that attribution; see their `LICENSE`.

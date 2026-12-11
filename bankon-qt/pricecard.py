@@ -109,15 +109,33 @@ class DragCard(QtWidgets.QWidget):
         super().__init__(parent)
         self.on_layout = None
         self._drag = None; self._resz = None
+        self.compact = False; self.in_menu = False; self.on_menu = None   # accordion + top-menu-bar docking (host sets on_menu)
+        self._press_at = None
+        self._click_t = QtCore.QTimer(self); self._click_t.setSingleShot(True)
+        self._click_t.setInterval(QtWidgets.QApplication.doubleClickInterval()); self._click_t.timeout.connect(self._compact_click)
         self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.OpenHandCursor)
+    def setVisible(self, v):                      # a card living in the top menu bar stays hidden on the map
+        super().setVisible(bool(v) and not self.in_menu)
+    def _compact_click(self):                     # single click on a ONE-LINE card opens it
+        if self.compact and hasattr(self, "set_compact"): self.set_compact(False)
+    def accordion_dblclick(self, e, title_h):
+        """Shared gesture: full card → double-click title = one line · one-line card → double-click = to the top menu bar
+        (or open again when no host menu is bound). Single click on a one-line card opens it."""
+        self._click_t.stop()
+        if self.compact:
+            if self.on_menu: self.on_menu(self)
+            else: self.set_compact(False)
+        elif e.position().y() <= title_h:
+            self.set_compact(True)
     def _resize_h(self, h):
         return max(90, min(420, h))
     def _in_grip(self, pos):
         return pos.x() > self.width() - 18 and pos.y() > self.height() - 18
     def mousePressEvent(self, e):
         if e.button() != QtCore.Qt.LeftButton: return
-        if self._in_grip(e.position()):
+        self._press_at = e.position()
+        if self._in_grip(e.position()) and not self.compact:
             self._resz = (e.position().x(), e.position().y(), self.width(), self.height())
         else:
             self._drag = e.position(); self.setCursor(QtCore.Qt.ClosedHandCursor)
@@ -136,6 +154,9 @@ class DragCard(QtWidgets.QWidget):
             self.setCursor(QtCore.Qt.SizeFDiagCursor if self._in_grip(e.position())
                            else QtCore.Qt.OpenHandCursor)
     def mouseReleaseEvent(self, e):
+        if self.compact and self._press_at is not None and (e.position() - self._press_at).manhattanLength() < 4:
+            self._click_t.start()                 # waits out the double-click window
+        self._press_at = None
         moved = self._drag is not None or self._resz is not None
         self._drag = self._resz = None
         self.setCursor(QtCore.Qt.OpenHandCursor)
@@ -149,12 +170,44 @@ class PriceCard(DragCard):
     move, ⇲ to resize, right-click → remove. `tzfmt(ts, fmt)` formats stamps; `sci()` says whether
     to print the quote's full decimal text instead of 2 dp."""
     removed = QtCore.Signal(object)
-    def __init__(self, parent, tzfmt=utc_fmt, sci=lambda: False, removable=True):
+    compact_changed = QtCore.Signal(bool)
+    COMPACT_H = 28
+    def __init__(self, parent, tzfmt=utc_fmt, sci=lambda: False, removable=True, compact_key=None):
         super().__init__(parent)
         self._tzfmt, self._sci, self._removable = tzfmt, sci, removable
         self._series, self._spot, self._err = [], None, ""
-        self.setToolTip("🪙 ₿TC/USD — public data (CoinGecko, hourly) · drag to move · drag ⇲ to resize · right-click to remove")
-        self.resize(300, 150)
+        self._ckey = compact_key; self._full_h = 150
+        self.compact = bool(compact_key and QtCore.QSettings("BANKON", "bankon-qt").value(compact_key, "false") == "true")
+        self.setToolTip("🪙 ₿TC/USD — public data (CoinGecko, hourly) · double-click the title = one line · double-click the line = "
+                        "into the top menu bar · click the line = chart again · drag to move · drag ⇲ to resize · right-click to remove")
+        self.resize(300, self.COMPACT_H if self.compact else 150)
+    def _resize_h(self, h):
+        return self.COMPACT_H if self.compact else max(90, min(420, h))
+    def mouseDoubleClickEvent(self, e):
+        """ACCORDION: double-click the title row → the price as ONE line; double-click that line → the top menu bar;
+        single click on the line → the chart again."""
+        self.accordion_dblclick(e, 30)
+    def menu_fields(self):
+        """(text, colour, priority) for the top-menu strip — priority 0 is never dropped, higher drops first."""
+        spot, sat = self._spot if self._spot else (None, None)
+        out = [("₿ " + (self._usd(spot) if spot else "price …"), ORANGE, 0)]
+        if len(self._series) >= 2 and self._series[-2][1]:
+            pct = (self._series[-1][1] - self._series[-2][1]) / self._series[-2][1] * 100
+            out.append((f"{pct:+.2f}%", GREEN if pct >= 0 else "#f85149", 1))
+        if sat: out.append((self._tzfmt(sat) + (" stale" if time.time() - sat > 3900 else ""), MUTED, 2))
+        return out
+    def compact_width(self):
+        f = QtGui.QFont(self.font()); f.setPointSize(11); f.setBold(True); w = QtGui.QFontMetricsF(f).horizontalAdvance("₿ $000,000.00 ") + 20
+        f.setPointSize(8); f.setBold(False); w += QtGui.QFontMetricsF(f).horizontalAdvance("+0.00%  00:00Z (stale)") + 12
+        return int(w)
+    def set_compact(self, on):
+        if on == self.compact: return
+        if on: self._full_h, self._full_w = self.height(), self.width()
+        self.compact = on
+        if on: self.resize(self.compact_width(), self.COMPACT_H)        # vertical AND horizontal: one line, its own width
+        else: self.resize(max(240, getattr(self, "_full_w", 300)), max(120, self._full_h))
+        if self._ckey: QtCore.QSettings("BANKON", "bankon-qt").setValue(self._ckey, "true" if on else "false")
+        self.update(); self.compact_changed.emit(on)
     def set_data(self, series, spot):
         self._series = list(series or []); self._err = ""
         if spot: self._spot = spot
@@ -175,9 +228,21 @@ class PriceCard(DragCard):
         qp.setPen(QtGui.QPen(QtGui.QColor(ORANGE), 1))
         qp.setBrush(QtGui.QBrush(QtGui.QColor(4, 7, 12, 215)))
         qp.drawRoundedRect(0, 0, w - 1, h - 1, 8, 8)
-        qp.setPen(QtGui.QColor(GRIP)); qp.drawText(w - 14, h - 5, "⇲")
         f = qp.font()
         spot, sat = self._spot if self._spot else (None, None)
+        if self.compact:                                           # ONE line: the digital price, the hour's change, its time
+            ch = ""
+            if len(self._series) >= 2 and self._series[-2][1]:
+                pct = (self._series[-1][1] - self._series[-2][1]) / self._series[-2][1] * 100
+                ch = f"{pct:+.2f}%"; chcol = GREEN if pct >= 0 else "#f85149"
+            f.setPointSize(11); f.setBold(True); qp.setFont(f); qp.setPen(QtGui.QColor(ORANGE))
+            txt = f"₿ {self._usd(spot)}" if spot else "₿ price …"
+            fm = QtGui.QFontMetricsF(f); qp.drawText(QtCore.QPointF(10, h / 2 + fm.ascent() / 2 - 2), txt); x = 10 + fm.horizontalAdvance(txt) + 8
+            f.setPointSize(8); f.setBold(False); qp.setFont(f); fm = QtGui.QFontMetricsF(f)
+            if ch: qp.setPen(QtGui.QColor(chcol)); qp.drawText(QtCore.QPointF(x, h / 2 + fm.ascent() / 2 - 1), ch); x += fm.horizontalAdvance(ch) + 8
+            if sat: qp.setPen(QtGui.QColor(MUTED)); qp.drawText(QtCore.QPointF(x, h / 2 + fm.ascent() / 2 - 1), self._tzfmt(sat) + (" (stale)" if time.time() - sat > 3900 else ""))
+            qp.end(); return
+        qp.setPen(QtGui.QColor(GRIP)); qp.drawText(w - 14, h - 5, "⇲")
         f.setPointSize(14); f.setBold(True); qp.setFont(f); qp.setPen(QtGui.QColor(ORANGE))
         qp.drawText(QtCore.QRectF(10, 4, w - 20, 24), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
                     f"₿ {self._usd(spot)}" if spot else "₿ price …")

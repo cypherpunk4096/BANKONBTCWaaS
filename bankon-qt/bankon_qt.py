@@ -55,8 +55,9 @@ EXPORT_CHOICES = ((1_000, "quick look", "≈ 150 KB"),
                   (20_000, "default", "≈ 3 MB · ~20 min of debug=net"),
                   (200_000, "deep", "≈ 30 MB"))
 # DEPTH buttons — a raised gradient that visibly presses in, and a result state (ok / error) the button shows itself
-DEPTH_BTN = ("QPushButton{color:#eef3f8;font-weight:700;padding:4px 11px;border-radius:6px;border:1px solid #2e6a8f;"
-             "border-bottom:3px solid #0b2a3d;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #24557a,stop:1 #12324a)}"
+DEPTH_BTN = ("QPushButton{color:#eef3f8;font-weight:700;padding:4px 11px;border-radius:6px;border:1px solid #3f86b3;"
+             "border-top:1px solid #6fb3dd;border-bottom:3px solid #06192a;"
+             "background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #2f6a94,stop:0.45 #1d4a6b,stop:1 #0e2a40)}"
              "QPushButton:hover{border-color:#00BFFF;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #2d6896,stop:1 #173f5c)}"
              "QPushButton:pressed{border-bottom:1px solid #0b2a3d;margin-top:2px;background:#0f2a3e}")
 DEPTH_BTN_OK = DEPTH_BTN.replace("#24557a", "#1d7a55").replace("#12324a", "#0d4a32").replace("#2e6a8f", "#16C784")
@@ -1515,6 +1516,87 @@ class OverviewTab(QtWidgets.QWidget):
         if not path: return
         spawn_fn(lambda: export_log_tail(n, path), lambda k: self.logmsg.setText(f"✓ exported {k:,} lines → {path}"),
                  lambda e: self.logmsg.setText(f"✗ export failed: {e}"))
+
+
+class MenuStrip(QtWidgets.QWidget):
+    """The top menu bar's free space, holding cards sent up from the Geo Map as ONE line each (₿ price · 🏠 node).
+    It takes exactly the width left over and follows every resize: as it grows, more fields show; as it shrinks, the
+    least important fields drop first, then the text elides. If the bar is tall enough the slots stack in rows.
+    Double-click a slot → back to its card on the map · right-click → menu. Empty = an invisible spacer."""
+    SEP = 14
+    def __init__(self, on_return):
+        super().__init__(); self._slots = {}; self._order = []; self._rects = {}; self._return = on_return
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred); self.setMinimumWidth(24)
+        self.setMouseTracking(True)
+    def add(self, key, fields_fn, tip):
+        self._slots[key] = (fields_fn, tip)
+        if key not in self._order: self._order.append(key)
+        self.updateGeometry(); self.update()
+    def remove(self, key):
+        self._slots.pop(key, None); self._order = [k for k in self._order if k != key]; self.updateGeometry(); self.update()
+    def has(self, key): return key in self._slots
+    def keys(self): return list(self._order)
+    def _font(self, bold):
+        f = QtGui.QFont(self.font()); f.setPointSize(9); f.setBold(bold); return f
+    def _fields(self, key):
+        try: return list(self._slots[key][0]() or [])
+        except Exception: return [("…", "#5a6b7b", 0)]
+    def sizeHint(self):
+        fm = QtGui.QFontMetricsF(self._font(True)); w = 0
+        for k in self._order: w += sum(fm.horizontalAdvance(t) + 10 for t, _c, _p in self._fields(k)) + self.SEP
+        return QtCore.QSize(int(w) + 8, 24)
+    def minimumSizeHint(self): return QtCore.QSize(24, 20)
+    def _fit(self, rows, width):
+        """Drop the highest-priority-number fields until every row fits its width."""
+        fm = QtGui.QFontMetricsF(self._font(True)); out = []
+        for row in rows:
+            flds = [(k, t, c, p) for k in row for (t, c, p) in self._fields(k)]
+            need = lambda fs: sum(fm.horizontalAdvance(t) + 10 for _k, t, _c, _p in fs) + self.SEP * len(row)
+            while need(flds) > width and any(p > 0 for *_x, p in flds):
+                worst = max(p for *_x, p in flds)
+                i = max(i for i, f in enumerate(flds) if f[3] == worst); flds.pop(i)
+            out.append(flds)
+        return out
+    def paintEvent(self, e):
+        if not self._order: return
+        qp = QtGui.QPainter(self); qp.setRenderHint(QtGui.QPainter.Antialiasing)
+        w, h = self.width(), self.height(); fm = QtGui.QFontMetricsF(self._font(True)); lh = fm.height() + 4
+        n_rows = min(len(self._order), max(1, int(h // lh)))           # vertical: stack slots when the bar is tall enough
+        rows = [self._order[i::n_rows] for i in range(n_rows)]
+        self._rects = {}; y0 = (h - n_rows * lh) / 2
+        for ri, flds in enumerate(self._fit(rows, w - 8)):
+            x = 4; y = y0 + ri * lh; cur = None; start = x
+            for k, t, c, p in flds:
+                if k != cur:
+                    if cur is not None:
+                        self._rects[cur] = QtCore.QRectF(start - 3, y, x - start, lh)
+                        qp.setPen(QtGui.QColor("#2e3d4c")); qp.drawText(QtCore.QPointF(x, y + fm.ascent() + 2), "│"); x += self.SEP
+                    cur, start = k, x
+                qp.setFont(self._font(p == 0)); qp.setPen(QtGui.QColor(c))
+                room = w - 4 - x
+                txt = fm.elidedText(t, QtCore.Qt.ElideRight, room) if fm.horizontalAdvance(t) > room else t
+                qp.drawText(QtCore.QPointF(x, y + fm.ascent() + 2), txt); x += fm.horizontalAdvance(txt) + 10
+                if x >= w - 4: break
+            if cur is not None:
+                self._rects[cur] = QtCore.QRectF(start - 3, y, x - start, lh)
+                qp.setPen(QtGui.QPen(QtGui.QColor("#14405c"), 1)); qp.setBrush(QtCore.Qt.NoBrush)
+        for k, r in self._rects.items():                                # each slot gets a faint frame so it reads as a card
+            qp.setPen(QtGui.QPen(QtGui.QColor("#1d4a6b"), 1)); qp.drawRoundedRect(r.adjusted(0, 1, 0, -1), 5, 5)
+        qp.end()
+    def _slot_at(self, pos):
+        return next((k for k, r in self._rects.items() if r.contains(pos)), None)
+    def mouseMoveEvent(self, e):
+        k = self._slot_at(e.position())
+        self.setCursor(QtCore.Qt.PointingHandCursor if k else QtCore.Qt.ArrowCursor)
+        self.setToolTip(self._slots[k][1] if k else "")
+    def mouseDoubleClickEvent(self, e):
+        k = self._slot_at(e.position())
+        if k: self._return(k)
+    def contextMenuEvent(self, e):
+        k = self._slot_at(QtCore.QPointF(e.pos()))
+        if not k: return
+        m = QtWidgets.QMenu(self); a = m.addAction("↩ back to its card on the Geo Map")
+        if m.exec(e.globalPos()) is a: self._return(k)
 
 
 class DockPanel(QtWidgets.QFrame):
@@ -4468,8 +4550,10 @@ class OracleTab(QtWidgets.QWidget):
             self._geo_w = QtWidgets.QLabel("🌍 turn the Geo Map on (toolbar) — the GEOmap.oracle reads its peers and geolocation")
             self._geo_w.setStyleSheet("color:#8aa0b4"); self.geo_box.addWidget(self._geo_w); return
         from geomap import AdvancedGeoWidget
-        self._geo_w = AdvancedGeoWidget(geo._my_latlon, lambda: geo._peers); self._geo_w.setMinimumHeight(220)
-        self.geo_box.addWidget(self._geo_w); self._geo_w.refresh_data()
+        inner = AdvancedGeoWidget(geo._my_latlon, lambda: geo._peers); inner.setMinimumHeight(220)
+        self._geo_w = DockPanel("🌍 GEOmap.oracle", inner, lambda: self.geo_chk.setChecked(False), key="geooracle")
+        self._geo_w.refresh_data = inner.refresh_data                # the oracle's refresh reaches the science inside
+        self.geo_box.addWidget(self._geo_w); inner.refresh_data()
     def _fill_price_hourly(self):
         """₿ price measured ON THE HOUR — from the shell's one PriceFeed (no fetch here; the oracle stays offline)."""
         feed = getattr(self.window(), "price", None)
@@ -7621,12 +7705,23 @@ class Main(QtWidgets.QMainWindow):
         self.core_lbl.setStyleSheet("color:#f85149; " + self._core_base)
         self.refresh_lbl = QtWidgets.QLabel("  ↻ —"); self.refresh_lbl.setStyleSheet("color:#0AC18E; " + CHIP); bar.addWidget(self.refresh_lbl)
         spacer = QtWidgets.QWidget(); spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred); bar.addWidget(spacer)
+        # the main bar is already full at laptop widths, so cards sent up get their OWN slim row of the top menu —
+        # the whole window width, shown only while something lives there
+        self.addToolBarBreak()
+        self.stripbar = self.addToolBar("menu strip"); self.stripbar.setMovable(False); self.stripbar.setObjectName("stripbar")
+        self.stripbar.setStyleSheet("QToolBar#stripbar{border:0;border-top:1px solid #0e2738;padding:0 4px;spacing:0}")
+        self.strip = MenuStrip(self._strip_return); self.stripbar.addWidget(self.strip); self.stripbar.hide()
+        self._strip_node = {}
         waas_btn = QtWidgets.QPushButton("+ Create Wallet (WaaS)"); waas_btn.setObjectName("waas")
         waas_btn.setToolTip(WAAS_URL); waas_btn.clicked.connect(lambda: webbrowser.open(WAAS_URL)); bar.addWidget(waas_btn)
 
         # bandwidth evidence chip: live in/out KB/s (comparison) + session totals since node
         # start (getnettotals) + uptime — sampled into the .history evidence trail (~1/min)
         self.price_chip = PriceChip(self.price, sci=lambda: DISPLAY["mode"] == "scientific"); bar.addWidget(self.price_chip)
+        self.price.updated.connect(lambda *_a: (self.strip.update(), self.strip.updateGeometry()))
+        for _k in [k for k in (QtCore.QSettings("BANKON", "bankon-qt").value("strip/docked", "") or "").split(",") if k in ("price", "node")]:
+            self.strip.add(_k, lambda k=_k: self._strip_fields(k), self.STRIP_TIPS[_k])     # remembered menu-bar cards
+        self.stripbar.setVisible(bool(self.strip.keys()))
         self.net_lbl = QtWidgets.QLabel("  ⇅ —"); self.net_lbl.setStyleSheet("color:#8aa0b4; font-family:'DejaVu Sans Mono',monospace; " + CHIP)
         self.net_lbl.setToolTip("₿andwidth — two truths, both shown: NODE = ₿itcoin Core's own accounting (getnettotals: "
                                 "▼ in / ▲ out live, Σ since node start, uptime) · LINK = the host's Wi-Fi/LAN interface "
@@ -7790,6 +7885,55 @@ class Main(QtWidgets.QMainWindow):
         for c in self._price_cards.values(): c.set_data(series, spot)
     def _price_cards_error(self, msg):
         for c in self._price_cards.values(): c.set_error(msg)
+    # ── top-menu strip: the Geo Map's ₿ price and 🏠 node cards, sent up as one line each ──
+    STRIP_TIPS = {"price": "🪙 ₿ price — from the Geo Map's card · double-click → back to the card · right-click → menu",
+                  "node": "🏠 ₿ANKON node — height · peers out/in · tip age · sync · double-click → back to its card"}
+    def _strip_card(self, key):
+        if self.geo is None: return None
+        return self.geo.price_overlay if key == "price" else self.geo.node_overlay
+    def _strip_fields(self, key):
+        if key == "price":
+            c = self._strip_card("price")
+            if c is not None: return c.menu_fields()
+            sp = self.price.spot
+            return [("₿ " + (f"${Decimal(str(sp[0])):,.2f}" if sp else "price …"), "#F7931A", 0)]
+        d = self._strip_node; bci, ni = d.get("bci") or {}, d.get("ni") or {}
+        out = [("🏠 ₿ANKON", "#F7931A", 0)]
+        if bci: out.append((f"{bci.get('blocks', 0):,}", "#eef3f8", 0))
+        if ni: out.append((f"{ni.get('connections_out', 0)}↑ {ni.get('connections_in', 0)}↓ peers", "#00BFFF", 1))
+        if bci.get("time"): out.append((f"tip {fmt_secs(time.time() - bci['time'])}", "#c9d4e0", 2))
+        if bci: out.append((f"sync {min(100.0, (bci.get('verificationprogress') or 0) * 100):.2f}%", "#16C784", 3))
+        if ni.get("subversion"): out.append((ni["subversion"].strip("/"), "#5a6b7b", 4))
+        return out
+    def _strip_poll(self):
+        if not self.strip.has("node"): return
+        def put(k):
+            def f(r, _stale=False): self._strip_node[k] = r; self.strip.update(); self.strip.updateGeometry()
+            return f
+        spawn("getblockchaininfo", put("bci"), timeout=10); spawn("getnetworkinfo", put("ni"), timeout=10)
+    def _strip_save(self):
+        QtCore.QSettings("BANKON", "bankon-qt").setValue("strip/docked", ",".join(self.strip.keys()))
+        self.stripbar.setVisible(bool(self.strip.keys()))
+    def _strip_dock(self, key):
+        self.strip.add(key, lambda k=key: self._strip_fields(k), self.STRIP_TIPS[key]); self._strip_save()
+        c = self._strip_card(key)
+        if c is not None: c.in_menu = True; c.hide()
+        if key == "node": self._strip_poll()
+        self.statusBar().showMessage(("🪙 ₿ price" if key == "price" else "🏠 node") + " is in the top menu bar — double-click it there to send it back", 7000)
+    def _strip_return(self, key):
+        self.strip.remove(key); self._strip_save()
+        c = self._strip_card(key)
+        if c is not None:
+            c.in_menu = False
+            if key == "price": self.geo._feed_toggled(self.price.enabled)
+            else: self.geo._update_nodeinfo()
+            self.geo._place_overlays()
+        else:
+            self.statusBar().showMessage("↩ removed from the menu bar — it returns to its card when the Geo Map is on", 7000)
+    def _strip_bind_geo(self):
+        for key in ("price", "node"):
+            c = self._strip_card(key); c.on_menu = lambda _c, k=key: self._strip_dock(k)
+            if self.strip.has(key): c.in_menu = True; c.hide()
     def _toggle_geo(self, on):
         # Build the Geo Map on enable (insert right after Net Map); destroy on disable so its
         # globe spin-timer + GeoIP work fully stop. The choice is REMEMBERED (default ON).
@@ -7801,6 +7945,7 @@ class Main(QtWidgets.QMainWindow):
                 self.geo.attach_price(self.price)                          # its 🪙 card rides the shared feed
                 self.geo.open_logs_for = self._logs_for_peer               # right-click a peer → its Logs / Net Log
                 self.geo.open_netlog_for = self._netlog_for_peer
+                self._strip_bind_geo()                                     # its two cards can live in the top menu bar
             i = self.tabs.indexOf(self.map) + 1
             self.tabs.insertTab(i, self.geo, "🌍 Geo Map")
             self.tabs.setCurrentWidget(self.geo)                  # currentChanged → refresh
@@ -7867,6 +8012,7 @@ class Main(QtWidgets.QMainWindow):
         # central refresh — drives every tab from the timer/button and stamps the time
         try: self.current().refresh()
         except Exception: pass
+        self._strip_poll()                                         # the menu-bar node line rides the same refresh
         if getattr(self, "_mp_panel", None) is not None and self.current() is self.node:   # docked Mempool rides the Node tab
             try: self.mp.refresh()
             except Exception: pass
@@ -8274,10 +8420,11 @@ QSS = """
   QWidget, QTabWidget::pane { background:#0b0f15; color:#eef3f8; }
   QTabWidget::pane { border:1px solid #0e3d57; border-radius:8px; }
   QLabel { color:#eef3f8; }
-  QPushButton { background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FFC06B, stop:1 #E6850A);
-    color:#1a1200; border:2px solid #7a4806; border-radius:8px; padding:5px 13px; font-weight:700; }
+  QPushButton { background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FFD99A, stop:0.12 #FFC06B, stop:0.6 #F29A1E, stop:1 #C96F06);
+    color:#1a1200; border:2px solid #6b3e04; border-top:1px solid #FFE3B0; border-bottom:3px solid #3d2302;
+    border-radius:8px; padding:5px 13px; font-weight:700; }
   QPushButton:hover { background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #38b6ff, stop:1 #0072d6); color:#fff; border:2px solid #00BFFF; }
-  QPushButton:pressed { background:#c77512; border:2px solid #00BFFF; }
+  QPushButton:pressed { background:#b8690f; border:2px solid #00BFFF; border-bottom:1px solid #00BFFF; padding-top:7px; padding-bottom:3px; }
   QPushButton:disabled { background:#1b2230; color:#5b6470; border:2px solid #2a3340; }
   QPushButton#danger { background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #d6464d, stop:1 #9e1f26); border:2px solid #5c1216; color:#fff; }
   QPushButton#danger:hover { background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #38b6ff, stop:1 #0072d6); border:2px solid #00BFFF; }

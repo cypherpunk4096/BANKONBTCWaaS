@@ -51,7 +51,22 @@ one short line each.
 ```bash
 tail -n0 -F ~/.bitcoin/debug.log \
  | grep --line-buffered -aE "UpdateTip|Saw new (cmpctblock )?header|\[warning\]|\[error\]|Error|error:|Corrupt|Shutdown|Network is unreachable|misbehav|Disk space|No space" \
- | grep --line-buffered -av "\[net\] \(received\|sending\)"
+ | gawk '/\[net\] (received|sending)/ { next } { print; fflush() }'
+```
+
+**Keep a single `grep` in a live pipe.** A second `grep` stage (for example `grep -v` to drop chatter) holds the last
+line it read until more input arrives, even with `--line-buffered`. Tested 2026-12-10: the `UpdateTip` that follows a
+header by under a second sat in the second grep until the next block's header, ten minutes later. Do the exclusion
+in `awk` with `next` and `fflush()` instead.
+
+**Overlap watches that expire.** A watch that runs for a fixed time leaves a gap between one ending and the next
+starting; on 2026-12-10 block 979,595 fell into such a gap. Start each watch by re-reading a bounded tail and showing
+only lines newer than a few minutes ago:
+
+```bash
+SINCE=$(date -u -d '-3 min' +%Y-%m-%dT%H:%M:%SZ)
+tail -c 8000000 -F ~/.bitcoin/debug.log | grep --line-buffered -aE "UpdateTip|Saw new" \
+ | gawk -v since="$SINCE" '$1 < since { next } { print; fflush() }'
 ```
 
 Healthy output is a pair of lines roughly every ten minutes: `Saw new header … peer=N`, then `UpdateTip … height=…`

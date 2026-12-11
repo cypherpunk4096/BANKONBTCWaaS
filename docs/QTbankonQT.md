@@ -294,3 +294,27 @@ Tab-by-tab, the current shipped behaviour:
   paint is ~0.19 s, a crosshair move a few ms.
 - **Time precision (right-click Σ).** Durations in seconds (default — sane actual), milliseconds or microseconds. Local
   measurements are sub-second exact; log-derived times are whole seconds unless `bitcoin.conf` has `logtimemicros=1`.
+- **Accordion cards → the top menu (2026-12-10).** The Geo Map's **🪙 ₿ price** and **🏠 ₿ANKON node** cards:
+  double-click the title → **one line** (price · hour's change · time / clock · height · peers); double-click the line →
+  it moves **into the top menu** (its own slim row under the toolbar, visible from Overview and every tab); single click
+  on a one-line card → full card again; double-click it in the menu (or right-click → ↩) → back to its card on the map.
+  The menu row takes the whole width and follows every resize: wider shows more fields, narrower drops the least
+  important first (Core version, then sync, tip age, peers), then elides; a tall bar stacks the slots in rows. A card
+  directly under the price card slides up when the price shrinks and back down when it grows. All remembered.
+  **🌍 GEOmap.oracle** (inside ₿TC.oracle) is the same accordion: click opens · double-click folds · double-click folded → off.
+- **Buttons — sharper outer shading:** a light top edge, a dark 3 px bottom edge and a three-stop gradient; pressing
+  sinks the label 2 px.
+- **flatearth — every connection, and the 📜 scroll.** The flat earth crops to the disc's square, and the strip of peers
+  with no map position (Tor · I2P · CJDNS · unmapped) used to fall outside it — on this node that was 15 of 23 peers.
+  They now have their own band under the disc, all of them, coloured by network (onion purple · i2p teal · cjdns
+  orange) with counts. **📜 scroll** (default on) draws the disc as an old chart unrolled from a scroll: parchment with
+  fibres and foxing, ink coasts and dashed borders, a degree-ruled rim, a cartouche, a compass rose and two rolled
+  rods; arcs are red-brown ink. Off = the dark chart.
+- **Every connection shown (2026-12-10).** Counted against Core: `getnetworkinfo` 25 · `getpeerinfo` 25 · Geo Map
+  25 on the flat map, 25 on the flatearth, 25 on the globe (8 on the sphere + 17 in its band). Before: the flat map
+  capped the no-position strip at 12 (4 missing) and the globe drew only the 8 located peers (16 missing). Inbound Tor
+  arrives from 127.0.0.1 (the local Tor proxy) and is labelled onion. The info line reads "✓ shown N of N connections";
+  the globe names peers on its far side.
+- **🌐 allnodes** (was "world nodes", off by default): Bitnodes-style census of every node this node knows — by
+  network, located vs without a position, de-duplicated by address-port. Connected peers keep their circles (ringed
+  over the cloud) on the map and their ringed dots on the sphere. See [inspiration-bitnodes.md](inspiration-bitnodes.md).
