@@ -5443,7 +5443,9 @@ class NetLogTab(QtWidgets.QWidget):
                 return dict(e, time=t2)
             except (ValueError, OverflowError):
                 return e
-        merged = list(d.get("events", [])) + ([_utc(e) for e in link_src()] if link_src else [])
+        # routine link SAMPLES (~2/min) would bury the peer events in a long-running app — only link CHANGES
+        # (drop, reconnect, degraded …) enter the table; the summary line shows the live link
+        merged = list(d.get("events", [])) + ([_utc(e) for e in link_src() if e.get("reason") != "sample"] if link_src else [])
         for e in sorted(merged, key=lambda x: str(x.get("time") or "")):
             key = (e.get("time"), e.get("addr"), e.get("kind"), e.get("peer"))
             if key in self._seen:
@@ -5470,6 +5472,15 @@ class NetLogTab(QtWidgets.QWidget):
     def _render(self):
         want = self.filter.currentText()
         rows = [e for e in self._events if want == "all" or e.get("kind") == want]
+        # a disconnect line carries only peer=N: borrow WHO it was from that peer's own connect/inbound event
+        who = {}
+        for e in self._events:
+            if e.get("peer") and e.get("kind") in ("connected", "inbound") and e.get("addr"): who[str(e["peer"])] = e
+        FILL = ("addr", "net", "conntype", "transport", "subver")
+        def _fill(e):
+            src = who.get(str(e.get("peer") or "")) if e.get("kind") == "disconnect" else None
+            return dict(e, **{k: src[k] for k in FILL if src.get(k) and not e.get(k)}) if src else e
+        rows = [_fill(e) for e in rows]
         q = self.addr_q.text().strip().lower()
         if q:
             rows = [e for e in rows if (q.startswith("#") and str(e.get("peer", "")) == q[1:])
@@ -5491,7 +5502,8 @@ class NetLogTab(QtWidgets.QWidget):
                      client or DASH,
                      (self._num(e.get("blocks")) + (" ⟲" if e.get("live") else "")) if e.get("blocks") else DASH,
                      e.get("net", "") or DASH,
-                     addr or DASH, e.get("reason", "") or DASH]   # note: only the failure/disconnect cause
+                     addr or ("short-lived — Core logs IPs only with logips=1" if k == "disconnect" else DASH),
+                     e.get("reason", "") or DASH]   # note: only the failure/disconnect cause
             for c, val in enumerate(cells):
                 it = QtWidgets.QTableWidgetItem(str(val))
                 if str(val) == DASH:                             # dim the intentional blanks
@@ -5506,7 +5518,10 @@ class NetLogTab(QtWidgets.QWidget):
         # the "note" column earns its space only when a visible row actually has a note
         has_note = any(e.get("reason") for e in rows)
         self.t.setColumnHidden(self.COLS.index("note"), not has_note)
-        self.t.resizeColumnsToContents()  # single measure per render (respects max section size)
+        if not getattr(self, "_widths_set", False):           # fixed widths, set once — never resize-to-contents on
+            for c, wdt in enumerate((128, 82, 58, 132, 34, 132, 92, 52, 300)):   # thousands of rows (HD 3000 rule)
+                if c < self.t.columnCount(): self.t.setColumnWidth(c, wdt)
+            self._widths_set = True
         self.t.setUpdatesEnabled(True)
         self.t.scrollToBottom()
         self._shown = len(rows)
@@ -6977,6 +6992,179 @@ class IceLanForensics(QtWidgets.QFrame):
                   "wpa_supplicant journal — nothing leaves the host. EtherApe (ICE → live wire capture) shows the same LAN as a picture.</span>")
 
 
+class BlackIceBoard(QtWidgets.QWidget):
+    """🖤 blackICE overview — what turning blackICE on opens by default: I.C.E.'s quick metrics, one glance, in a
+    HIGH-CONTRAST palette for the light blackICE theme (dark ink on #f4f4ef, ≥ 7:1). Every number comes from the same
+    source I.C.E. reads — netkeep link snapshot, wpa_supplicant drops, Core RPC, the Console's block race, /sys
+    thermal, the .history trail — fetched off the UI thread, refreshed every 10 s only while this tab is visible."""
+    INK = {"ok": "#00663a", "watch": "#7a4f00", "act": "#a1001d", "info": "#004b82", "text": "#000000", "muted": "#3d3d3d"}
+    # tasteful TRANSPARENCY: frosted-glass tiles — a white veil at 45 % over the (92 %-opaque) window, tinted ~8 % by
+    # the tile's state. Pure stylesheet rgba: no blur, no QGraphicsEffect (the HD 3000 rule — an effect costs heat).
+    WASH = {"ok": "rgba(0,102,58,0.08)", "watch": "rgba(122,79,0,0.10)", "act": "rgba(161,0,29,0.10)",
+            "info": "rgba(0,75,130,0.06)", "text": "rgba(255,255,255,0.45)", "muted": "rgba(255,255,255,0.45)"}
+    def _tile_css(self, lvl):
+        return (f"QFrame{{border:2px solid #000;border-radius:8px;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                f"stop:0 rgba(255,255,255,0.55),stop:1 rgba(255,255,255,0.30))}}"
+                f"QFrame#tilewash{{border:0;border-radius:6px;background:{self.WASH[lvl]}}}")
+    TILES = [("link", "🔗 link"), ("radio", "📻 radio"), ("gw", "📶 gateway"), ("drops", "⛔ Wi-Fi drops 24 h"),
+             ("peers", "🕸 peers"), ("nets", "🧅 networks"), ("reach", "🌐 reachability"), ("lat", "⏱ peer latency"),
+             ("bw", "⇅ bandwidth now"), ("tip", "⛓ chain tip"), ("race", "🏁 announce → tip"), ("keep", "🔁 netkeep"),
+             ("temp", "🌡 CPU"), ("wall", "🛡 wall"), ("trail", "📜 evidence")]
+    def __init__(self, ice):
+        super().__init__(); self.ice = ice; self._nt = None; self._busy = False
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(14, 12, 14, 12); v.setSpacing(10)
+        h = QtWidgets.QLabel("🖤 blackICE — I.C.E. at a glance"); h.setStyleSheet("font-size:17px;font-weight:800;color:#000;border:0")
+        v.addWidget(h)
+        self.verdict = QtWidgets.QLabel("reading…"); self.verdict.setStyleSheet("font-size:20px;font-weight:900;border:2px solid #000;border-radius:6px;padding:6px 10px")
+        v.addWidget(self.verdict)
+        g = QtWidgets.QGridLayout(); g.setSpacing(8); self.tiles = {}
+        for i, (k, lab) in enumerate(self.TILES):
+            f = QtWidgets.QFrame(); f.setStyleSheet(self._tile_css("text"))
+            wash = QtWidgets.QFrame(f); wash.setObjectName("tilewash")
+            ol = QtWidgets.QVBoxLayout(f); ol.setContentsMargins(2, 2, 2, 2); ol.addWidget(wash)
+            fl = QtWidgets.QVBoxLayout(wash); fl.setContentsMargins(8, 4, 8, 6); fl.setSpacing(2)
+            t = QtWidgets.QLabel(lab); t.setStyleSheet("border:0;color:#3d3d3d;font-size:11px;font-weight:700")
+            val = QtWidgets.QLabel("—"); val.setStyleSheet("border:0;font-size:19px;font-weight:900;color:#000")
+            sub = QtWidgets.QLabel(""); sub.setWordWrap(True); sub.setStyleSheet("border:0;color:#000;font-size:11px")
+            fl.addWidget(t); fl.addWidget(val); fl.addWidget(sub); g.addWidget(f, i // 4, i % 4)
+            self.tiles[k] = (val, sub, f)
+        v.addLayout(g)
+        foot = QtWidgets.QHBoxLayout()
+        self.asof = QtWidgets.QLabel(""); self.asof.setStyleSheet("border:0;color:#3d3d3d;font-size:11px"); foot.addWidget(self.asof, 1)
+        b = QtWidgets.QPushButton("🧊 open I.C.E. for detail"); b.clicked.connect(lambda: self.window().tabs.setCurrentWidget(self.ice)); foot.addWidget(b)
+        b = QtWidgets.QPushButton("↻"); b.setToolTip("refresh now"); b.clicked.connect(self.refresh); foot.addWidget(b)
+        v.addLayout(foot); v.addStretch(1)
+        self._t = QtCore.QTimer(self); self._t.setInterval(10_000); self._t.timeout.connect(self.refresh); self._t.start()
+    def _set(self, k, val, sub="", lvl="text"):
+        a, b, f = self.tiles[k]; a.setText(val); b.setText(sub)
+        a.setStyleSheet(f"border:0;font-size:19px;font-weight:900;color:{self.INK[lvl]};background:transparent")
+        if getattr(f, "_lvl", None) != lvl: f.setStyleSheet(self._tile_css(lvl)); f._lvl = lvl      # restyle only on change
+    @staticmethod
+    def _gather():
+        from services import ice_netkeep as N, history_service as H
+        import collections
+        d = {"t": time.monotonic()}
+        try: d["link"] = N.link_state()
+        except Exception as e: d["link"] = {"err": str(e)}
+        try:                                                     # one disconnect writes ~3 journal lines within a
+            raw = N.recent_drops(24, 600); ev = []                # second or two → count EVENTS (lines > 5 s apart)
+            from datetime import datetime as _dt
+            for ts, bssid, code, text in raw:
+                t = _dt.fromisoformat(ts[:19]).timestamp() if ts else 0
+                if not ev or t - ev[-1][0] > 5: ev.append([t, code, text, ts])
+                elif code == 4: ev[-1][1:3] = [code, text]          # the locally generated reason is the root cause
+            d["drops"] = {"events": len(ev), "lines": len(raw), "last": ev[-1][3] if ev else None,
+                          "why": collections.Counter(e[2] for e in ev).most_common(1)[0][0] if ev else ""}
+        except Exception: d["drops"] = None
+        try: d["rate"] = N.link_rate((d.get("link") or {}).get("iface") or "")
+        except Exception: d["rate"] = {}
+        try: d["keep"] = N.service_state()
+        except Exception: d["keep"] = None
+        try: d["v6"] = bool(subprocess.run(["ip", "-6", "route", "show", "default"], capture_output=True, text=True, timeout=5).stdout.strip())
+        except Exception: d["v6"] = None
+        for m in ("getnetworkinfo", "getpeerinfo", "getnettotals", "getblockchaininfo"):
+            try: d[m] = rpc(m, timeout=10)
+            except Exception: d[m] = None
+        try: d["race"] = (fetch_json("/api/blockrace") or {}).get("blocks", [])
+        except Exception: d["race"] = []
+        try: d["hist"] = (H.size_bytes(), next((e for e in H.read_recent(300) if e.get("kind") in ("connected", "inbound", "disconnect", "failed")), None))
+        except Exception: d["hist"] = (None, None)
+        d["nets"] = collections.Counter(p.get("network") for p in (d.get("getpeerinfo") or []))
+        return d
+    def refresh(self):
+        if self._busy or not self.isVisible(): return
+        self._busy = True
+        spawn_fn(self._gather, self._show, lambda _e: setattr(self, "_busy", False))
+    def _show(self, d):
+        self._busy = False; lv = []
+        L = d.get("link") or {}
+        if L.get("err") or not L.get("present"):
+            self._set("link", "no Wi-Fi", L.get("err", "") or "no wireless device", "watch"); lv.append("watch")
+        else:
+            ok = L.get("state") == "up" and not L.get("degraded")
+            self._set("link", f"{L.get('iface')} {L.get('state')}", f"SSID {L.get('ssid') or '—'} · {L.get('signal', '?')} % · {L.get('band') or ''} · power-save {L.get('powersave') or '?'}"
+                      + (" · AIRGAP" if L.get("airgap") else "") + (" · hard gate" if L.get("hardgate") else ""), "ok" if ok else "watch")
+            lv.append("ok" if ok else "watch")
+        pg = L.get("ping") or {}
+        if pg:
+            loss = pg.get("loss_pct") or 0; lvl = "ok" if loss == 0 and (pg.get("avg_ms") or 0) < 50 else "watch" if loss < 100 else "act"
+            avg = pg.get("avg_ms") or 0.0
+            shown = fmt_secs(avg / 1000) if DISPLAY.get("time_dp") else f"{avg:.1f} ms"
+            self._set("gw", shown, f"{L.get('gw') or '—'} · loss {loss} % · max {pg.get('max_ms') or 0:.1f} ms", lvl); lv.append(lvl)
+        dr = d.get("drops")
+        if dr is None: self._set("drops", "—", "wpa_supplicant journal unreadable", "info")
+        else:
+            n = dr["events"]; lvl = "ok" if n == 0 else "watch" if n < 24 else "act"
+            last = dr["last"]; ago = ""
+            if last:
+                from datetime import datetime as _dt
+                try: ago = " · last " + fmt_secs(time.time() - _dt.strptime(last, "%Y-%m-%dT%H:%M:%S%z").timestamp()) + " ago"
+                except Exception: ago = ""
+            self._set("drops", f"{n}", f"disconnect events ({dr['lines']} journal lines){ago} · mostly: {dr['why'] or '—'}", lvl); lv.append(lvl)
+        rt = d.get("rate") or {}
+        if rt.get("signal_dbm") is not None or rt.get("rx_mbps") is not None:
+            sd = rt.get("signal_dbm"); lvl = "ok" if sd is not None and sd >= -67 else "watch" if sd is not None and sd >= -75 else "act" if sd is not None else "info"
+            self._set("radio", f"{sd} dBm" if sd is not None else "—", f"PHY ▼ {rt.get('rx_mbps') or '?'} ▲ {rt.get('tx_mbps') or '?'} Mbit/s · ≥ −67 dBm is solid, < −75 dBm drops", lvl); lv.append(lvl)
+        pi = d.get("getpeerinfo") or []
+        if pi:
+            inb = [p for p in pi if p.get("inbound")]
+            clear_in = sum(1 for p in inb if p.get("network") in ("ipv4", "ipv6"))
+            v6 = d.get("v6")
+            self._set("reach", f"clearnet in {clear_in} · overlay in {len(inb) - clear_in}",
+                      ("clearnet port closed from outside — inbound arrives only via Tor/I2P (router forward pending)" if not clear_in and inb else
+                       "clearnet inbound reaching the node") + f" · IPv6 route {'up' if v6 else 'down' if v6 is not None else '?'}",
+                      "info" if clear_in else "watch")
+            import statistics as _st
+            po = [p["pingtime"] * 1000 for p in pi if p.get("pingtime") and not p.get("inbound")]
+            pn = [p["pingtime"] * 1000 for p in pi if p.get("pingtime") and p.get("inbound")]
+            mo = _st.median(po) if po else None; mn = _st.median(pn) if pn else None
+            self._set("lat", f"out {mo:.0f} ms" if mo is not None else "—",
+                      (f"in {mn:.0f} ms" if mn is not None else "in —") + " · medians · Tor/I2P peers run slower than clearnet",
+                      "ok" if mo is not None and mo < 400 else "watch" if mo is not None else "info")
+        ks = d.get("keep")
+        self._set("keep", ks or "not installed", "bankon-ice-netkeep: gateway watch + reconnect ladder", "ok" if ks == "active" else "act" if ks == "failed" else "watch")
+        if ks == "failed": lv.append("act")
+        ni = d.get("getnetworkinfo") or {}
+        if ni:
+            o, i = ni.get("connections_out", 0), ni.get("connections_in", 0); lvl = "ok" if o >= 8 else "watch" if o >= 4 else "act"
+            self._set("peers", f"↗ {o} · ↙ {i}", f"{o + i} connected · maxconnections set in bitcoin.conf", lvl); lv.append(lvl)
+        nets = d.get("nets") or {}
+        if nets: self._set("nets", " · ".join(f"{k} {v}" for k, v in nets.most_common()), "by Core's network field", "info")
+        nt = d.get("getnettotals") or {}
+        if nt:
+            if self._nt:
+                dt = max(0.5, d["t"] - self._nt[2]); rin = (nt["totalbytesrecv"] - self._nt[0]) / dt; rout = (nt["totalbytessent"] - self._nt[1]) / dt
+                self._set("bw", f"▼ {fmt_rate(max(0, rin))} ▲ {fmt_rate(max(0, rout))}", f"over the last {dt:.0f} s · totals ▼ {fmt_bytes(nt['totalbytesrecv'])} ▲ {fmt_bytes(nt['totalbytessent'])}", "info")
+            else:
+                self._set("bw", "measuring…", "the rate needs two samples (10 s)", "info")
+            self._nt = (nt["totalbytesrecv"], nt["totalbytessent"], d["t"])
+        bc = d.get("getblockchaininfo") or {}
+        if bc:
+            age = time.time() - (bc.get("time") or time.time()); behind = (bc.get("headers", 0) or 0) - (bc.get("blocks", 0) or 0)
+            lvl = "act" if behind > 2 else "watch" if behind or age > 3600 else "ok"
+            self._set("tip", f"{bc.get('blocks', 0):,}", f"block age {fmt_secs(age)} · headers {bc.get('headers', 0):,}" + (f" · {behind} behind" if behind else " · in step"), lvl); lv.append(lvl)
+        rc = d.get("race") or []
+        if rc:
+            last = rc[-1]; c = last.get("connect_s")
+            self._set("race", "—" if c is None else fmt_secs(c), f"block {last.get('height', 0):,} · first from peer {last.get('firstPeer')} ({last.get('firstAddr') or '?'})",
+                      "ok" if (c or 0) <= 15 else "watch" if (c or 0) <= 60 else "act")
+        t, zone = self.ice._cpu_temp(with_zone=True)
+        if t is not None:
+            lvl = "act" if t >= 85 else "watch" if t >= 70 else "ok"; self._set("temp", fmt_temp(t), zone or "", lvl); lv.append(lvl)
+        sh = self.ice.shield.isChecked()
+        self._set("wall", "shield ON" if sh else "shield off", "AIRGAP " + ("ON — radios cut" if L.get("airgap") else "off") + " · UI shield blocks injected input", "ok" if sh or L.get("airgap") else "info")
+        size, last = d.get("hist") or (None, None)
+        self._set("trail", fmt_bytes(size) if size is not None else "—",
+                  (f"last peer event: {last.get('kind')} {last.get('addr') or ('#' + str(last.get('peer'))) if last else ''}" if last else "no peer events yet"), "info")
+        worst = "act" if "act" in lv else "watch" if "watch" in lv else "ok"
+        txt = {"ok": "● ALL CLEAR — link, peers, chain and heat within limits", "watch": "● WATCH — something drifted; see the amber tiles",
+               "act": "● ACT — see the red tiles"}[worst]
+        self.verdict.setText(txt)
+        self.verdict.setStyleSheet(f"font-size:20px;font-weight:900;border:2px solid #000;border-radius:8px;padding:6px 10px;"
+                                   f"color:{self.INK[worst]};background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {self.WASH[worst]},stop:1 rgba(255,255,255,0.25))")
+        self.asof.setText("as of " + time.strftime("%H:%M:%S") + " · refreshed every 10 s while shown · sources: netkeep, wpa_supplicant journal, Core RPC, Console block race, /sys thermal, .history")
+
+
 class TransportSwitches(QtWidgets.QFrame):
     """ICE transport controls — the physical links SPINTRADE rides. Just switches:
     VPN · Bluetooth · Ethernet · Infrared, each on/off. Lives ONLY in the 🧊 ICE tab and
@@ -7707,8 +7895,10 @@ class Main(QtWidgets.QMainWindow):
                                 "Computed from the dark palette — see docs/design.md → Polarity inversion.")
         self.inv_chk.toggled.connect(self._toggle_invert); bar.addWidget(self.inv_chk)
         self.blackice_chk = QtWidgets.QCheckBox(" 🖤 blackICE")     # transparent · black font · black outlines
-        self.blackice_chk.setToolTip("blackICE theme — transparent fields, black font, thin prominent black outline "
-                                     "on every field (mutually exclusive with ◐ invert).")
+        self.blackice_chk.setToolTip("blackICE — high-contrast light theme (black ink, black outlines) that OPENS the "
+                                     "🖤 blackICE overview: I.C.E.'s quick metrics at a glance (link, gateway, drops, "
+                                     "peers, networks, bandwidth, chain tip, announce→tip, CPU, wall, evidence). "
+                                     "Off = back to the dark theme and the tab you were on. Exclusive with ◐ invert.")
         self.blackice_chk.toggled.connect(self._toggle_blackice); bar.addWidget(self.blackice_chk)
         # ⛓ keeping ₿itcoin Core up to date is part of the purpose: the node is its own systemd unit and
         # keeps running when this UI closes (default). Mirrored in the 🛠 Admin popup; off = stop it on exit.
@@ -7821,6 +8011,17 @@ class Main(QtWidgets.QMainWindow):
         if on and self.inv_chk.isChecked():
             self.inv_chk.blockSignals(True); self.inv_chk.setChecked(False); self.inv_chk.blockSignals(False)
         apply_theme("blackice" if on else "dark")
+        # blackICE DEFAULTS to the I.C.E. overview — quick, accurate metrics up front; off = back where you were
+        if on:
+            if getattr(self, "bice", None) is None: self.bice = BlackIceBoard(self.ice)
+            self._bice_prev = self.tabs.currentWidget()
+            if self.tabs.indexOf(self.bice) == -1: self.tabs.insertTab(0, self.bice, "🖤 blackICE")
+            self.tabs.setCurrentWidget(self.bice); self.bice.refresh()
+        elif getattr(self, "bice", None) is not None:
+            i = self.tabs.indexOf(self.bice)
+            if i != -1: self.tabs.removeTab(i)
+            prev = getattr(self, "_bice_prev", None)
+            if prev is not None and self.tabs.indexOf(prev) != -1: self.tabs.setCurrentWidget(prev)
     def _style_spin_chk(self, on):
         # state is unmistakable at ALL times: candle green + ON while attached, red OFF otherwise
         self.spin_chk.setText(" ⟲ SPINTRADE ON" if on else " ⟲ SPINTRADE OFF")

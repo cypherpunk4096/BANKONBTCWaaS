@@ -25,6 +25,8 @@ All notable changes to the BANKON tools monorepo. Component versions are indepen
 - **2026-12-09 incident:** netkeep crash-loop fixed (autoconnect alive through drops); Wi-Fi powersave off;
   bitcoind unit stops by signal; Peers·load evidence de-starved + efficiency vs average; why more peers did not
   help (spinning-disk seek ceiling, 97 % busy at 74 reads/s) documented; natpmp=0; dial level 3 queued.
+- **🖤 blackICE opens the I.C.E. overview:** 15 high-contrast frosted tiles (link, radio, gateway, drops as events, peers, networks, reachability, latency, bandwidth, tip, announce→tip, netkeep, CPU, wall, evidence) + one verdict.
+- **📡 Net Log shows its data:** routine link samples out, disconnects filled from the peer's own connect event, fixed widths.
 - **I.C.E. evidence table:** every row names its address or source (disconnects looked up by peer number, samples labelled), newest first, peers · samples · all filter.
 - **Flat map: drag to move with wrap** east–west (true) and north–south (marked repeat); zoom + position kept across refreshes; double-click = whole world.
 - **docs/log-monitoring.md §9:** what a healthy synced node looks like — the overnight watch (134 blocks: median 0 s header→tip, 90 % ≤ 2 s; first announcers).

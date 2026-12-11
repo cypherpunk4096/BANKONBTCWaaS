@@ -333,3 +333,11 @@ Tab-by-tab, the current shipped behaviour:
   on the real map. **Zoom and position now survive data refreshes** (before, every refresh re-fitted the view and left
   the zoom counter wrong). Wheel = zoom · drag = pan · double-click = whole world, centred. flatearth (a disc) pans
   within the disc, no wrap.
+- **🖤 blackICE opens the I.C.E. overview (2026-12-11).** The toolbar's 🖤 blackICE switches to the high-contrast light
+  theme and opens a 🖤 blackICE tab first — 15 frosted, state-tinted tiles (link · radio · gateway · Wi-Fi drops as
+  events · peers · networks · reachability · latency · bandwidth · chain tip · announce→tip · netkeep · CPU · wall ·
+  evidence) under one verdict (ALL CLEAR · WATCH · ACT). Off returns to the dark theme and the previous tab. Detail
+  and sources: [ICE.md](ICE.md).
+- **📡 Net Log shows its data (2026-12-11).** Routine Wi-Fi link samples no longer flood the table (link changes stay);
+  disconnects borrow role/transport/client/network/address from the peer's own connect event; short-lived peers are
+  labelled; fixed column widths (render 49 → 23 ms). See [ICE.md](ICE.md).

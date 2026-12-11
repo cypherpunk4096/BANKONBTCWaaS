@@ -459,3 +459,30 @@ short inbound attempts) are never in the live list, and Core writes peer IPs to 
 They are labelled "short-lived — Core logs IPs only with logips=1". Turning `logips=1` on would name them all — and
 put every peer IP in `debug.log` (see [log-monitoring.md](log-monitoring.md) §8 on removing networking information);
 that trade is yours.
+
+### 🖤 blackICE — opens the I.C.E. overview (2026-12-11)
+Turning **🖤 blackICE** on applies the high-contrast light theme **and opens the 🖤 blackICE tab first**: I.C.E.'s
+quick metrics at a glance, one verdict on top (● ALL CLEAR · ● WATCH · ● ACT). Off = back to the dark theme and the
+tab you were on. Tiles (refreshed every 10 s, only while shown, all off the UI thread):
+
+| tile | source | what it says |
+|---|---|---|
+| 🔗 link · 📻 radio · 📶 gateway | netkeep `link_state`, `iw link`, gateway ping | iface/SSID/band/power-save · signal dBm + PHY rates · gateway avg/max ms, loss |
+| ⛔ Wi-Fi drops 24 h | wpa_supplicant journal | disconnect **events** (one drop writes ~3 lines — 141 lines = 46 events on 2026-12-11), time since the last, the main reason |
+| 🕸 peers · 🧅 networks · 🌐 reachability · ⏱ latency | Core RPC | out/in · by network · clearnet vs Tor/I2P inbound + IPv6 route · median ping out/in |
+| ⇅ bandwidth · ⛓ chain tip · 🏁 announce → tip | `getnettotals` deltas · `getblockchaininfo` · Console block race | live ▼/▲ · height, block age, in step · last block's connect time and first announcer |
+| 🔁 netkeep · 🌡 CPU · 🛡 wall · 📜 evidence | systemd user unit · /sys thermal · shield/AIRGAP · .history | watchdog state · temperature · countermeasures · trail size + last peer event |
+
+**Contrast and transparency:** dark ink on #f4f4ef (green #00663a · amber #7a4f00 · red #a1001d · blue #004b82, all
+≥ 7:1), black 2 px outlines; frosted tiles — a white veil over the slightly see-through window, tinted ~8 % by each
+tile's state. Pure stylesheet colour: no blur, no graphics effect (the HD 3000 heat rule).
+**First reading (2026-12-11 09:10 UTC): ● ACT** — 46 Wi-Fi drops in 24 h (inactivity timeouts) on a −72…−74 dBm signal,
+CPU 81–82 °C; peers 18 out · 17 in, chain in step, announce → tip 0–1 s. Clearnet inbound 0 (all 17 inbound via
+Tor/I2P — the router forward is still pending).
+
+### 📡 Net Log — data back in view (2026-12-11)
+The Net Log held its events but showed mostly "—": routine Wi-Fi link samples (~2 a minute) were merged into the table
+and, in a long-running app, filled the newest rows the table scrolls to; disconnect lines carry only `peer=N`. Now
+routine samples stay out (link *changes* stay in), a disconnect borrows role/transport/client/network/address from
+that peer's own connect or inbound event, never-logged short-lived peers are labelled as such, and column widths are
+fixed (render 49 → 23 ms on 92 rows). Measured after: address column 0 blank of 87 rows.
