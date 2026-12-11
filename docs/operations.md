@@ -346,3 +346,11 @@ or crawlers, harmless with 225 free slots.
 inbound peers can pull over Wi-Fi — at today's ~1 GiB/day it would not bite. The structural speed-up remains
 chainstate on the SSD (your rule keeps the datadir on SOLID). Reconnecting ethernet would steady the link.
 **Watching it:** Console `/api/peerratio` (per-minute rates, efficiency, settings compared) · ₿TC.oracle network tiles.
+
+### ₿locks tab showed 4 blocks (fixed 2026-12-11)
+`/api/recentblocks` read recent blocks only from `UpdateTip` lines in a bounded tail of `debug.log`. With `debug=net`
+that tail covers under an hour, so it held 4 blocks. It now fills to the requested count by walking back with
+`getblockheader` from the oldest logged block — in-memory headers that already carry the tx count — cached by hash
+(fetched once, 4,096 kept), at most 220 per request and stopped on the first RPC error. Measured: 100 blocks contiguous,
+all tx counts, 0.12 s cold / 0.01 s warm; 200 (the maximum) contiguous. The response's `walked` field says how many
+headers that request fetched.

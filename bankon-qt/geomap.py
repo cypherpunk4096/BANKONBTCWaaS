@@ -119,7 +119,12 @@ def bind(**host):
     globals().update({k: v for k, v in host.items() if v is not None})
 
 
-NETC = {"onion": "#9b59b6", "i2p": "#1abc9c", "cjdns": "#e67e22"}      # peers with no map position, by network
+NETC = {"onion": "#e5c07b", "i2p": "#1abc9c", "cjdns": "#e06c75"}      # network RING of a no-position peer (fill = direction)
+# CONNECTION direction (who dialled) — its own two colours, never shared with the traffic law:
+DIR_OUT, DIR_IN = "#00BFFF", "#C678DD"      # blue = ₿ANKON dialled out · violet = the peer dialled in
+# TRAFFIC direction (bytes this second) — the comets, as everywhere in ₿ANKON: orange = data IN · green = data OUT
+def dir_color(inbound, alpha=255):
+    c = QtGui.QColor(DIR_IN if inbound else DIR_OUT); c.setAlpha(alpha); return c
 
 
 def peer_net(p):
@@ -547,8 +552,9 @@ class GlobeWidget(QtWidgets.QWidget):
         # great-circle arcs — projected once per frame, then REUSED by the packet flow so the
         # comets ride the exact same curve the eye sees (heading adapts to the sphere's angle)
         proj_arcs = [[self._proj(la, lo, cx, cy, R) for (la, lo) in arc] for arc in self._arcs]
-        qp.setPen(QtGui.QPen(QtGui.QColor(247, 147, 26, 180), 1.2))
-        for pa in proj_arcs:
+        for i, pa in enumerate(proj_arcs):                             # arc = the CONNECTION, coloured by who dialled
+            pk = self._peers[i] if i < len(self._peers) else {}
+            qp.setPen(QtGui.QPen(dir_color(pk.get("inbound", False), 170), 1.2))
             self._polyline(qp, pa)
         for i, p in enumerate(self._peers):
             if i >= len(proj_arcs): break
@@ -642,7 +648,9 @@ class GlobeWidget(QtWidgets.QWidget):
         from collections import Counter
         f = qp.font(); f.setPointSize(8); f.setBold(False); qp.setFont(f)
         byn = Counter(peer_net(p) for p in un)
-        lab = f"⚫ connected without a map position ({len(un)}): " + " · ".join(f"{k} {v}" for k, v in byn.most_common())
+        nin = sum(1 for p in un if p.get("inbound"))
+        lab = (f"⚫ connected without a map position ({len(un)}: ↗ {len(un) - nin} out · ↙ {nin} in): "
+               + " · ".join(f"{k} {v}" for k, v in byn.most_common()) + "   fill = direction · ring = network")
         per = max(1, int((w - 24) // 13)); rows = (len(un) + per - 1) // per
         y0 = h - 10 - rows * 13 - 16
         qp.setPen(QtCore.Qt.NoPen); qp.setBrush(QtGui.QColor(4, 7, 12, 170))
@@ -650,7 +658,7 @@ class GlobeWidget(QtWidgets.QWidget):
         qp.setPen(QtGui.QColor("#8aa0b4")); qp.drawText(QtCore.QPointF(12, y0 + 9), lab)
         for i, p in enumerate(un):
             x = 14 + (i % per) * 13; y = y0 + 16 + (i // per) * 13
-            qp.setPen(QtGui.QPen(QtGui.QColor("#0a121b"), 1)); qp.setBrush(QtGui.QColor(NETC.get(peer_net(p), "#5a6b7b")))
+            qp.setPen(QtGui.QPen(QtGui.QColor(NETC.get(peer_net(p), "#5a6b7b")), 1.8)); qp.setBrush(dir_color(p.get("inbound")))
             qp.drawEllipse(QtCore.QRectF(x, y, 9, 9))
             self._hits.append((x + 4.5, y + 4.5, 4.5, {"addr": p.get("addr"), "tip": unlocated_tip(p),
                                                       "label": ((p.get("addr") or "")[:28], f"{peer_net(p)} · {'in' if p.get('inbound') else 'out'} · no map position")}))
@@ -1893,8 +1901,10 @@ class GeoMapTab(QtWidgets.QWidget):
         # great-circle arcs from our node to each connected peer (inferred edges)
         if my and show_conn:
             mx, my_y = self.proj(my[1], my[0])
-            arc_pen = (QtGui.QPen(QtGui.QColor(139, 37, 0, 165), 1.1) if self._scroll        # red-brown ink on the parchment
-                       else QtGui.QPen(QtGui.QColor(247, 147, 26, 120), 1.0))
+            def arc_pen_for(inb):                                 # arc = the CONNECTION, coloured by who dialled
+                c = dir_color(inb, 175 if self._scroll else 140)
+                if self._scroll: c = c.darker(150)                 # deeper ink on the parchment
+                return QtGui.QPen(c, 1.1)
             self._flows = []
             for p in self._peers:
                 ip, _host = self._peer_ip(p)
@@ -1910,7 +1920,7 @@ class GeoMapTab(QtWidgets.QWidget):
                     if not started: path.moveTo(x, y); started = True
                     else: path.lineTo(x, y)
                     px = x; pts.append((x, y))
-                self.scene.addPath(path, arc_pen)
+                self.scene.addPath(path, arc_pen_for(p.get("inbound")))
                 ri, ro = self._rates.get(p.get("addr"), (0.0, 0.0))
                 self._flows.append([pts, _flow_frac(ri), _flow_frac(ro), link_quality(p), p.get("addr"), 0.0])
             _macc = getattr(self, "_my_acc", None)
@@ -1941,7 +1951,7 @@ class GeoMapTab(QtWidgets.QWidget):
             if an.get("org"): asncc[an["org"][:22]] += 1
             x, y = self.proj(g["lon"], g["lat"])
             traf = p.get("bytessent", 0) + p.get("bytesrecv", 0); inbound = p.get("inbound")
-            col = QtGui.QColor("#16C784") if traf > (1 << 20) else (QtGui.QColor("#F7931A") if inbound else QtGui.QColor("#00BFFF"))
+            col = dir_color(inbound)                         # dot = WHO DIALLED (blue out · violet in); size = traffic
             r = 4 + min(4, traf / (1 << 21))               # smaller dots — the map, not the marker, is the point
             acc = g.get("acc") or 0
             if acc: accs.append(acc)
@@ -1981,7 +1991,7 @@ class GeoMapTab(QtWidgets.QWidget):
             # quality + the political-mode label + the FULL hover card (ip · location ·
             # accuracy · speed: ping + live ▼/▲ B/s · traffic · direction)
             _ri, _ro = self._rates.get(p.get("addr"), (0.0, 0.0))
-            gpeers.append({"addr": p.get("addr"), "id": p.get("id"), "lat": g["lat"], "lon": g["lon"], "col": col, "r": max(2.2, r * 0.45), "acc": acc,
+            gpeers.append({"addr": p.get("addr"), "id": p.get("id"), "inbound": bool(inbound), "lat": g["lat"], "lon": g["lon"], "col": col, "r": max(2.2, r * 0.45), "acc": acc,
                            "pin": _flow_frac(_ri), "pout": _flow_frac(_ro),
                            "q": link_quality(p),
                            "label": ((p.get("addr") or "")[:28],
@@ -2035,7 +2045,7 @@ class GeoMapTab(QtWidgets.QWidget):
             for p in unlocated:
                 if ux + 10 > x0 + wmax: ux = x0; uy += 13
                 c = QtGui.QColor(NETC.get(peer_net(p), "#5a6b7b"))
-                d = self.scene.addEllipse(ux, uy, 9, 9, QtGui.QPen(QtGui.QColor("#3b2a14" if self._scroll else "#0a121b"), 1), QtGui.QBrush(c))
+                d = self.scene.addEllipse(ux, uy, 9, 9, QtGui.QPen(c, 1.8), QtGui.QBrush(dir_color(p.get("inbound"))))
                 d.setToolTip(unlocated_tip(p))
                 ux += 13
             band = uy + 13 - (self.H / 2 + m)
@@ -2050,8 +2060,8 @@ class GeoMapTab(QtWidgets.QWidget):
             if rows > 1: lab.setPos(8, uy - 4 - (rows - 1) * 13)                 # every peer shown — rows grow upward
             for i, p in enumerate(unlocated):
                 dx = ux + (i % per) * 13; dy = uy - (rows - 1 - i // per) * 13
-                d = self.scene.addEllipse(dx, dy, 9, 9, QtGui.QPen(QtGui.QColor("#0a121b"), 1),
-                                          QtGui.QBrush(QtGui.QColor(NETC.get(peer_net(p), "#5a6b7b"))))
+                d = self.scene.addEllipse(dx, dy, 9, 9, QtGui.QPen(QtGui.QColor(NETC.get(peer_net(p), "#5a6b7b")), 1.8),
+                                          QtGui.QBrush(dir_color(p.get("inbound"))))
                 d.setToolTip(unlocated_tip(p))
         # Log-based connection ACTIVITY — geolocate recent connect/fail events when the peer RPC is
         # choked, so the geo map / globe isn't empty during IBD. connected=green · failed=red · inbound=blue.
@@ -2104,10 +2114,11 @@ class GeoMapTab(QtWidgets.QWidget):
             _kn = len(self._net or [])
             self.info.setText(
                 (self._census_txt(net_when, _kn) + " · " if self._net else "") +
+                (f"↗ out {sum(1 for p in self._peers if not p.get('inbound'))} · ↙ in {sum(1 for p in self._peers if p.get('inbound'))} · ") +
                 (f"✓ shown {located + _unl} of {len(self._peers)} connections" if located + _unl == len(self._peers)
                  else f"⚠ shown {located + _unl} of {len(self._peers)} connections") +
                 (f" (Core reports {self._ni['connections']})" if (self._ni or {}).get("connections") not in (None, len(self._peers)) else "") +
-                f" — {located} on the map + {_unl} without a position (tor/i2p/unmapped) · {len(cc)} countries{_amed} · orange dots = data IN · green = data OUT · "
+                f" — {located} on the map + {_unl} without a position (tor/i2p/unmapped) · {len(cc)} countries{_amed} · dots & arcs: blue = ₿ANKON dialled out · violet = peer dialled in (size = traffic) · comets: orange = data IN · green = data OUT · "
                 "arcs inferred · geo approximate (EPSG:4326)" + ("" if HAVE_GEOIP else "  (GeoIP DB missing)"))
         top_c = "  ".join(f"{flag(iso)} {iso} {n}" for iso, n in cc.most_common(12))
         top_a = "  ·  ".join(f"{o} {n}" for o, n in asncc.most_common(4))

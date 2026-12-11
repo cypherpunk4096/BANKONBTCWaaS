@@ -77,7 +77,7 @@ When `cs_main` is locked by validation, RPC calls time out. These endpoints read
 
 - `GET /api/synctip` — last `UpdateTip`: height, verification progress, cumulative tx, coin cache.
 - `GET /api/coremon` — daemon up/feeding/off, derived from the TCP port + log freshness.
-- `GET /api/recentblocks` — recent blocks from `UpdateTip` lines (+ on-demand `nTx` enrichment).
+- `GET /api/recentblocks` — recent blocks from `UpdateTip` lines (+ on-demand `nTx` enrichment), filled to `n` by a cached `getblockheader` walk-back when the log tail is short.
 - `GET /api/netactivity` — peer connect/disconnect/fail activity parsed from the log.
 
 ---
@@ -98,7 +98,7 @@ Responses are `{ "ok": true, … }` or `{ "ok": false, "error": "…" }`.
 ### Blocks & the BTC.oracle
 | Method / path | Purpose |
 |---|---|
-| `GET /api/recentblocks?n=90` | recent blocks (height, hash, time, **nTx**). nTx is enriched on demand from `getblockheader` — bounded to 24/request, circuit-safe, cached in `NTX` so repeats are instant. Returns `enriched` count + `source`. |
+| `GET /api/recentblocks?n=90` | recent blocks (height, hash, time, **nTx**). nTx is enriched on demand from `getblockheader` — bounded to 24/request, circuit-safe, cached in `NTX` so repeats are instant. Returns `enriched` count + `source`. Short log tail → filled to `n` by a cached header walk-back (≤ 220/request, `walked` count). |
 | `GET /api/oracle` | "clock on a Bitcoin block": genesis time, height, all-time & windowed avg block time, protocol target, recommended poll interval. |
 | `GET /api/synctip` | live tip from `debug.log` (see §3). |
 | `GET /api/coremon` | daemon liveness/feeding state (see §3). |

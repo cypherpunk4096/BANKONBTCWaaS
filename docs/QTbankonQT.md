@@ -318,3 +318,10 @@ Tab-by-tab, the current shipped behaviour:
 - **🌐 allnodes** (was "world nodes", off by default): Bitnodes-style census of every node this node knows — by
   network, located vs without a position, de-duplicated by address-port. Connected peers keep their circles (ringed
   over the cloud) on the map and their ringed dots on the sphere. See [inspiration-bitnodes.md](inspiration-bitnodes.md).
+- **Connection direction vs traffic direction (2026-12-11).** Two different truths, now two separate colour pairs.
+  *Who dialled* — dots and arcs: **blue = ₿ANKON dialled out · violet = the peer dialled in** (dot size = traffic).
+  *Which way the bytes flow right now* — the comets, unchanged everywhere in ₿ANKON: **orange = data IN · green = data
+  OUT**. Before, a dot turned green once it had carried 1 MiB, hiding its direction, and orange meant both "inbound
+  peer" and "data in". Peers without a map position: fill = direction, ring = network (onion amber · i2p teal · cjdns
+  rose). The info line leads with "↗ out N · ↙ in M". Verified against `getpeerinfo`: 33 of 33 peers, 0 direction
+  mismatches; live rates are per-peer byte-counter deltas every 5 s (sum matched Core's own hourly average).

@@ -125,7 +125,7 @@ Answers are cached 10 min. The same routes exist on the BANKON.ETH twin (`:4448`
   vs last-third averages), never absolute size. Powers Control's 🩸 monit0r panel.
 
 ### Blocks, oracle & sync (live during IBD — read from `debug.log`)
-- **GET `/api/recentblocks?n=90`** — recent blocks `{ height, hash, time, nTx }`. `nTx` is enriched on demand from `getblockheader` (≤24/request, circuit-safe, cached) → returns `enriched` + `source`.
+- **GET `/api/recentblocks?n=90`** — recent blocks `{ height, hash, time, nTx }`. `nTx` is enriched on demand from `getblockheader` (≤24/request, circuit-safe, cached) → returns `enriched` + `source`. When the bounded log tail holds fewer than `n` blocks (with `debug=net` it covers under an hour), the rest are filled by walking back with `getblockheader` — cached by hash, ≤ 220 per request, stops on the first RPC error; `walked` = headers fetched by that request, `source` = `debug.log + headers`. Max `n` = 200.
 - **GET `/api/oracle`** — genesis time, height, all-time & windowed avg block time, protocol target, recommended poll interval.
 - **GET `/api/synctip`** — last `UpdateTip`: height, progress, cumulative tx, coin cache.
 - **GET `/api/coremon`** — daemon up/feeding/off (TCP port + log freshness; no RPC).

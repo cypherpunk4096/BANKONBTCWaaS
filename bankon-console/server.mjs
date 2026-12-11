@@ -550,6 +550,7 @@ async function warmChain() {
 // already have, so the list grows and always tracks Bitcoin Core's tip. Guarded; per-burst budget.
 let RECENT_BLOCKS = [], building = false, lastBurst = 0;
 const NTX = new Map();   // height -> nTx, accumulated from cheap getblockheader calls (persists across requests)
+const HDR = new Map();   // hash -> {height,time,nTx,previousblockhash} — headers walked back past the log tail (fetched once)
 const RECENT_MAX = Number(process.env.BANKON_RECENT_MAX) || 200;   // how many to retain
 const RECENT_BUDGET = Number(process.env.BANKON_RECENT_BUDGET) || 60;  // max new blocks fetched per burst
 async function burstBlocks() {
@@ -590,6 +591,28 @@ app.get('/api/recentblocks', async (req, res) => {
     blocks.push({ height, hash: mh[1], time: md ? Math.floor(Date.parse(md[1]) / 1000) : null, nTx: cached });
   }
   blocks.reverse();   // newest first
+  // FILL TO N: with debug=net the bounded log tail holds well under an hour of UpdateTip lines (4 blocks on 2026-12-11),
+  // so walk back from the oldest logged block by getblockheader (in-memory headers, carry nTx), cached by hash so each
+  // header is fetched once; budget-capped per request and stopped on the first RPC error (IBD-safe).
+  let walked = 0;
+  if (blocks.length && blocks.length < n) {
+    let prev = null;
+    try { prev = HDR.get(blocks[blocks.length - 1].hash)?.previousblockhash
+                 ?? (await rpcCached('full', 'getblockheader', [blocks[blocks.length - 1].hash], null, CHAIN_T)).value?.previousblockhash; } catch {}
+    let budget = 220;
+    while (prev && blocks.length < n && budget-- > 0) {
+      let h = HDR.get(prev);
+      if (!h) {
+        try { const v = (await rpcCached('full', 'getblockheader', [prev], null, CHAIN_T)).value;
+              h = { height: v.height, time: v.time, nTx: v.nTx, previousblockhash: v.previousblockhash }; HDR.set(prev, h); walked++; }
+        catch { break; }
+      }
+      blocks.push({ height: h.height, hash: prev, time: h.time, nTx: h.nTx });
+      if (typeof h.nTx === 'number') NTX.set(h.height, h.nTx);
+      prev = h.previousblockhash;
+    }
+    if (HDR.size > 4096) for (const k of [...HDR.keys()].slice(0, HDR.size - 4096)) HDR.delete(k);
+  }
   if (!blocks.length && RECENT_BLOCKS.length)          // fallback to RPC burst cache if log unreadable
     return res.json({ ok: true, blocks: RECENT_BLOCKS.slice(0, n), building, asOf: lastBurst, total: RECENT_BLOCKS.length, source: 'rpc' });
   // fill in missing tx counts for the visible window (cheap header call, capped per request)
@@ -604,7 +627,7 @@ app.get('/api/recentblocks', async (req, res) => {
   }
   if (NTX.size > 5000) for (const k of [...NTX.keys()].slice(0, NTX.size - 5000)) NTX.delete(k);
   res.json({ ok: true, blocks, building: false, asOf: Date.now(), total: blocks.length,
-             source: 'debug.log', enriched });
+             source: walked || blocks.length > 0 && HDR.size ? 'debug.log + headers' : 'debug.log', enriched, walked });
 });
 
 // BTC.oracle — "keeps the time on a Bitcoin Block". The genesis block starts the
