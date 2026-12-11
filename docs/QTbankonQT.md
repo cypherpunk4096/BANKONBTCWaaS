@@ -96,8 +96,8 @@ The **🛠 Admin** toolbar button opens the **ADMIN popup** — every toolbar to
 SPINTRADE, invert, blackICE, refresh rate, thermal pause) as two-way mirrors, plus admin
 actions (refresh-all, open Console/WaaS, clear RPC cache, wipe `.history` with confirm,
 reset saved layout) and a **🧊 I.C.E — the tool** section: open the console's ICE tab or
-launch the full standalone controller (`~/ICE/ice.py`). **🖤 blackICE is only the THEME;
-🧊 I.C.E is the tool** — the thermal wall + RF kill-switch (AIRGAP) + forensics; per
+launch the full standalone controller (`~/ICE/ice.py`). **🖤 blackICE is the high-contrast THEME plus a
+read-only I.C.E. overview tab (quick metrics); 🧊 I.C.E is the tool** — the thermal wall + RF kill-switch (AIRGAP) + forensics; per
 `ICE.md` the admin only *links* to it, every ICE action executes in ICE itself. The popup
 **auto-opens at startup when it was open last time** (default on, remembered), docked
 beside the globe. It follows the ₿ANKON launcher's window choreography: **⚓ DOCK**
