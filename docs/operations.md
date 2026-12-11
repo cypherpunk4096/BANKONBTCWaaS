@@ -325,3 +325,24 @@ then slowest, are evicted. The **preferred list** is the fastest N dialable node
 set — so it follows the preferred node count up and down. Seed-hostname peers are stored under the IP they actually
 reached. The fast-preference updater (*/api/node/fastpref*, OFF by default — its rotation drops a peer each cycle)
 tops up from this list first. Qt: ☰ → Tools → **📒 Node book** (fastest / recent, show N, preferred, store).
+
+## 📶 Bandwidth and peer settings — assessment 2026-12-11 (26.5 h at maxconnections 256)
+| measure | value |
+|---|---|
+| peers | 31 now: 18 out (8 full-relay · 2 block-relay · 8 manual) · 13 in; 6 h average 18 out · 15 in |
+| traffic since start | 0.52 GiB received · 1.00 GiB sent → about 1.5 GiB/day |
+| average rate | 5.7 KiB/s down · 11.0 KiB/s up (last hour 6.8 · 11.1) |
+| who carries it | the top manual seed (petertodd) 26 % of bytes, mostly blocks and transactions *to* us; inbound peers 27 %, mostly data we serve them |
+| efficiency (block bytes ÷ all bytes) | out 1.8 %, in ~0 % — normal for a synced node: almost all traffic is transaction relay |
+| networks | onion 17 · ipv4 11 · i2p 2 · ipv6 1; Tor raises median ping (513 ms over 6 h) but the first announcers are clearnet peers |
+| block arrival | header → connected tip in ≤ 1–2 s for almost every block; rare 8–30 s pauses are disk validation (chainstate on the spinning disk) |
+
+**Reading.** 256 maximum connections cost little: inbound settled near 15, upload is about 1 GiB/day, and the cost relative
+to the earlier setting is 1.05×. Upload is double download because the node serves its inbound (mostly Tor) peers —
+that is the node contributing to the network. Seven inbound peers had sent under 200 KB in over an hour: listeners
+or crawlers, harmless with 225 free slots.
+
+**Settings.** Keep maxconnections 256. Optional, your decision: `maxuploadtarget` (for example 5000 MiB/day) caps what
+inbound peers can pull over Wi-Fi — at today's ~1 GiB/day it would not bite. The structural speed-up remains
+chainstate on the SSD (your rule keeps the datadir on SOLID). Reconnecting ethernet would steady the link.
+**Watching it:** Console `/api/peerratio` (per-minute rates, efficiency, settings compared) · ₿TC.oracle network tiles.
